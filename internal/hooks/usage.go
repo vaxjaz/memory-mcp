@@ -182,7 +182,7 @@ func newFlags(cmd string) (*flag.FlagSet, *flags) {
 		o.probeFile = fs.String("probe", "", "read-only probe check from event JSON file, or - for stdin")
 		o.expectedRecord = fs.String("expect", "", "with --probe, check whether this full record ID directly matches")
 		o.expectedCue = fs.String("expect-cue", "", "with --expect, check this specific cue ID")
-		o.doctorOut = fs.String("out", "", "write the full JSON report to a new file and print only its path")
+		o.doctorOut = fs.String("out", "", "write the report to a new file and print only its path; applies to the full, --challenge and --probe reports")
 	case "hook":
 		_ = fs.Bool(legacyExperienceHooksFlag, false, "accepted for older installed launchers")
 	}

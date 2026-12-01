@@ -287,6 +287,9 @@ func seedExperience(t *testing.T, s *Store, in ExperienceWrite) Entry {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = s.ForceRecallState(ctx, receipt.ID, RecallApproved); err != nil {
+		t.Fatal(err)
+	}
 	entry, err := s.Read(ctx, receipt.ID)
 	if err != nil {
 		t.Fatal(err)

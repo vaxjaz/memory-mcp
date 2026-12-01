@@ -294,6 +294,8 @@ def main():
                 {"when": {"field": "mcp_tool", "op": "eq", "value": "ask"}, "field": "text", "op": "contains", "entrances": ["entPick"]}]), project=str(rig.a)))
             CURRENT[:] = [first.get("id") if ok else None, second.get("id") if ok2 else None, third.get("id") if ok3 else None]
             report.check("three records with a cue are stored", all(CURRENT), (first, second, third))
+            # This matrix is about what reaches a cue; the records stand as a review admitted them.
+            rig.admit(*CURRENT)
             for step in (seeding, paths, reasons, carriers, hooks, notations):
                 try:
                     step(report, rig)

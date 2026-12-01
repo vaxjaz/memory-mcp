@@ -120,6 +120,8 @@ func inspectManagedWorkflow(report, c map[string]any, services []map[string]any,
 								expected = probes.postMatcher(name)
 							case "PostToolUseFailure":
 								expected = probes.failureMatcher(name)
+							case "PermissionRequest":
+								expected = permissionToolMatcher(name)
 							}
 							if expected != "" && service["matches_opened_data_dir"] == true && g["matcher"] != expected {
 								mismatchedMatchers++

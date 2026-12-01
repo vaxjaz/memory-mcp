@@ -41,6 +41,12 @@ def main():
                 with closing(sqlite3.connect((data / "memory.db").as_uri() + "?mode=ro", uri=True)) as database:
                     return tuple(database.iterdump())
 
+            def admit(*ids):
+                """Stand in for a review that admitted these records; this file is about the protocol."""
+                with closing(sqlite3.connect(data / "memory.db", timeout=30)) as database:
+                    database.execute("UPDATE entries SET recall_state=3 WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)
+                    database.commit()
+
             def assert_rejected_unchanged(payload, issue):
                 before = snapshot()
                 response = host.tool("memory_experience_record", payload, expect_error=True)
@@ -86,11 +92,16 @@ def main():
                 assert_rejected_unchanged(authored_text, "experience.cues[0].text")
             saved = host.tool("memory_experience_record", draft)
             assert saved["indexed"]
-            assert not any(draft["admission"]["future_decision"] in sql for sql in snapshot())
+            # The admission reason travels with the record for a later review, and only there:
+            # memory_read shows it; no search reaches it.
+            admission = host.tool("memory_read", {"id": saved["id"]})["entry"]["profile"]["admission"]
+            assert admission["future_decision"] == draft["admission"]["future_decision"] and admission["evidence_ref"] == "fixture:runtime" and admission["admitted_at"], admission
+            assert not host.tool("memory_search", dict(scope=scope, query="dependent conditions"))["results"]
             assert_rejected_unchanged(missing, "admission")
             preview = saved["trigger_preview"]
+            # A new record waits for a review: its entrances are listed, and it does not interrupt.
             assert preview == {
-                "scope": scope, "record_status": "eligible", "wakeup_enabled": True, "entrance_count": 1,
+                "scope": scope, "record_status": "pending", "wakeup_enabled": True, "entrance_count": 1,
                 "entrances": [{"cue_id": "cancellation", "op": "token", "case_sensitive": False, "normalize": "whitespace", "value": "取消 OBJ-001"}],
             }, preview
             assert host.tool("memory_experience_record", draft)["id"] == saved["id"]
@@ -151,6 +162,7 @@ def main():
             errors = host.tool("memory_reference_record", no_authority, expect_error=True)["content"][0]["text"]
             assert "agreement.authority" in errors and "agreement.cues[0].evidence_refs[0]" in errors, errors
             # Run the configured executable hook, not only the store methods.
+            admit(saved["id"])
             events = json.loads(config.read_text())["hooks"]["events"]
             handler = events["PreToolUse"][0]["hooks"][0]
             def hook(name, **fields):
@@ -246,7 +258,8 @@ def main():
             assert not superseded["trigger_preview"].get("entrances"), superseded
             subprocess.run(setup + ["--disable-wakeup"], check=True, capture_output=True)
             disabled = host.tool("memory_experience_record", alias_edit)["trigger_preview"]
-            assert disabled["record_status"] == "eligible" and disabled["wakeup_enabled"] is False, disabled
+            # New entrances were not reviewed with the record, so it waits again.
+            assert disabled["record_status"] == "pending" and disabled["wakeup_enabled"] is False, disabled
         finally:
             host.close()
         print(json.dumps(dict(result="PASS", coverage="actual executable MCP: indexed writes, trigger previews, revisions, multi-query recall, source identity, paging, drift and admission",

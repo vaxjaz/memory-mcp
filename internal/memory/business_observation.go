@@ -171,7 +171,7 @@ func (s *Store) ObservedBusinessMatches(ctx context.Context, host, scope, sessio
 		if er != nil {
 			continue
 		}
-		if e.Entry.Scope != scope || e.Entry.RootID != m.RootID || !e.Entry.Current || e.Entry.NeedsReview || e.Entry.State.State != "active" || e.Entry.Profile == nil || profileExpired(e.Entry.Profile) {
+		if e.Entry.Scope != scope || e.Entry.RootID != m.RootID || !e.Entry.Current || e.Entry.NeedsReview || !recallIsMatched(e.Entry.RecallState) || e.Entry.State.State != "active" || e.Entry.Profile == nil || profileExpired(e.Entry.Profile) {
 			continue
 		}
 		// Cue material is deliberately absent from the serialized observation.

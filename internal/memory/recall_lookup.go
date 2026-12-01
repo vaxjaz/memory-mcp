@@ -160,8 +160,12 @@ func (s *Store) LookupExperience(ctx context.Context, in ExperienceLookup) (Expe
 	for next < len(ranked) && len(out.Items) < limit {
 		r := ranked[next]
 		e := r.Entry
-		item := ExperienceItem{ID: e.ID, RootID: e.RootID, Title: e.Title, BodySHA256: e.BodySHA256, SourceKind: "legacy_evidence", NeedsReview: e.NeedsReview, MatchedQueries: r.Queries, MatchedTerms: r.Terms}
-		if e.Profile != nil && e.Profile.Experience != nil && len(entryCues(e)) > 0 {
+		item := ExperienceItem{ID: e.ID, RootID: e.RootID, Title: e.Title, BodySHA256: e.BodySHA256, SourceKind: "legacy_evidence", NeedsReview: e.NeedsReview, RecallState: e.RecallState, RecallStatus: RecallStateName(e.RecallState), MatchedQueries: r.Queries, MatchedTerms: r.Terms}
+		// A compact experience is delivered in its structured form once it is
+		// subject to recall review, with or without cues. Older cue-less records
+		// keep the navigation excerpt they always had.
+		structured := e.Profile != nil && e.Profile.Experience != nil && (len(entryCues(e)) > 0 || e.RecallState != RecallLegacy)
+		if structured {
 			item.SourceKind = "experience"
 			item.Experience = visibleExperience(e.Profile.Experience)
 			features, _ := json.Marshal(item.Experience)

@@ -13,6 +13,29 @@ import (
 	"time"
 )
 
+// admitForDelivery marks a freshly written record as allowed to interrupt.
+// These tests are about delivery mechanics; recall admission has its own tests.
+func admitForDelivery(t *testing.T, s *Store, id string) {
+	t.Helper()
+	if err := s.ForceRecallState(ctx, id, RecallApproved); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// recordAdmitted writes through the real path and then admits the new record,
+// for tests whose subject is what happens after admission.
+func recordAdmitted(t *testing.T, s *Store, in ExperienceWrite) ExperienceReceipt {
+	t.Helper()
+	receipt, err := s.RecordExperience(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.ID != "" {
+		admitForDelivery(t, s, receipt.ID)
+	}
+	return receipt
+}
+
 // Every fact in this fixture is synthetic and stays in t.TempDir().
 func deliveryFixture(t *testing.T) (*Store, string, ExperienceWrite) {
 	s, p, in := experienceFixture(t)
@@ -23,9 +46,11 @@ func deliveryFixture(t *testing.T) (*Store, string, ExperienceWrite) {
 		{ID: "remark", Label: "备注变化", EvidenceRefs: []string{"fixture:counterexample"}, Matches: []CueMatch{{Rule:matching.Rule{Op:"token"},Entrances:[]string{"WorkOrder.remark"}}, {Rule:matching.Rule{Op:"token"},Entrances:[]string{"RemarkInput.java"}}, {Rule:matching.Rule{Op:"token", Normalize:"whitespace"},Entrances:[]string{"调整回馈备注"}}}},
 		{ID: "log_input", Label: "取值入口", EvidenceRefs: []string{"fixture:counterexample"}, Matches: []CueMatch{{Rule:matching.Rule{Op:"token"},Entrances:[]string{"FeedbackLogBuilder.build"}}, {Rule:matching.Rule{Op:"token"},Entrances:[]string{"FeedbackLogBuilder.java"}}, {Rule:matching.Rule{Op:"token", Normalize:"whitespace"},Entrances:[]string{"生成回馈日志"}}}},
 	}
-	if _, err := s.RecordExperience(ctx, in); err != nil {
+	receipt, err := s.RecordExperience(ctx, in)
+	if err != nil {
 		t.Fatal(err)
 	}
+	admitForDelivery(t, s, receipt.ID)
 	if err := s.ExperienceStartTurn(ctx, "codex", in.Scope, "consumer", "t1", "e1"); err != nil {
 		t.Fatal(err)
 	}
@@ -144,9 +169,9 @@ func TestDeliveryA09A17A22A43(t *testing.T) {
 	observeDelivery(t, s, "e2", page)
 	other.PreviousID = saved.ID
 	other.Experience.Boundary = "合成新增版本边界：事务失败路径另行核对"
-	revised, err := s.RecordExperience(ctx, other)
-	if err != nil || revised.ID == saved.ID || revised.RootID != saved.RootID {
-		t.Fatal("A22/A43", revised, err)
+	revised := recordAdmitted(t, s, other)
+	if revised.ID == saved.ID || revised.RootID != saved.RootID {
+		t.Fatal("A22/A43", revised)
 	}
 	if c := probeDelivery(t, s, p, "WorkOrder.remark"); c.ID == "" || c.Matches[0].ID != revised.ID {
 		t.Fatal("old receipt covered revision", c)
@@ -258,9 +283,7 @@ func TestDeliveryA11A27A29(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		in.Experience.Cues = append(in.Experience.Cues, ExperienceCue{ID: fmt.Sprintf("fact_%d", i), Label: "隔离关联", EvidenceRefs: []string{"fixture:counterexample"}, Matches: []CueMatch{{Rule:matching.Rule{Op:"token", Normalize:"whitespace"},Entrances:[]string{fmt.Sprintf("业务关联%d", i)}}}})
 	}
-	if _, e := s.RecordExperience(ctx, in); e != nil {
-		t.Fatal(e)
-	}
+	recordAdmitted(t, s, in)
 	all := "业务关联0 业务关联1 业务关联2 业务关联3"
 	c := probeDelivery(t, s, p, all)
 	body := nativeLookup(t, s, p, "newbody", c.ID, 0)
@@ -453,6 +476,9 @@ func TestDeliveryA21A24A28A39Atomic(t *testing.T) {
 	if err != nil || revision.ID == saved.ID {
 		t.Fatal("A39", revision, err)
 	}
+	// The revision is pending review again; delivery of the new version is the
+	// subject here, so admit it.
+	admitForDelivery(t, s, revision.ID)
 	c := probeDelivery(t, s, p, "FeedbackLogBuilder.build")
 	if c.ID == "" || c.Context != "" {
 		t.Fatal("new risk demoted to cue", c)
@@ -531,7 +557,7 @@ func TestDeliveryA32MigrationAndRollback(t *testing.T) {
 	}
 	in.PreviousID = r.ID
 	in.Experience.Boundary = "合成修订边界"
-	s.RecordExperience(ctx, in)
+	recordAdmitted(t, s, in)
 	before, _ := s.Export(ctx)
 	b, _ := json.Marshal(before.Entries)
 	backup := filepath.Join(t.TempDir(), "before.db")

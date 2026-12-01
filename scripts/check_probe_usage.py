@@ -167,6 +167,10 @@ def main():
             assert "use value" in str(error), error
             assert snapshot() == before
 
+            # The hook half needs records a review admitted; their cues were replayed above as written.
+            with closing(sqlite3.connect(data / "memory.db", timeout=30)) as db:
+                db.execute("UPDATE entries SET recall_state=3 WHERE id IN (?, ?)", (general["id"], guarded["id"]))
+                db.commit()
             for name, tool, args, want_outcome, _ in samples:
                 payload = dict(hook_event_name="PreToolUse", cwd=str(project), session_id=name,
                                tool_name=tool, tool_input=args)

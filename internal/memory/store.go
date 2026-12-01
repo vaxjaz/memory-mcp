@@ -49,6 +49,8 @@ type Entry struct {
 	CreatedAt              string            `json:"created_at,omitempty"`
 	Current                bool              `json:"current"`
 	NeedsReview            bool              `json:"needs_review"`
+	RecallState            int               `json:"recall_state"`
+	RecallHits             int               `json:"recall_hits"`
 	Links                  []Link            `json:"links"`
 	Profile                *Profile          `json:"profile,omitempty"`
 	State                  ManagedState      `json:"management"`
@@ -65,6 +67,8 @@ type Draft struct {
 	experienceValidated bool
 	experienceKey       string
 	requestFingerprint  string
+	// recallState is set by the tool write paths. Zero keeps a legacy row.
+	recallState int
 	// preCommit runs inside Put's write transaction, after dedup and revision
 	// checks and immediately before the entry insert. The W(x) write judgment
 	// re-checks comparison candidates here so a concurrent writer between the
@@ -92,6 +96,9 @@ type Store struct {
 	db       *sql.DB
 	Dir      string
 	readOnly bool
+	// VerifyCueSamples is wired in by the server, which owns the tool rules.
+	// A recall verdict is rejected while it is nil.
+	VerifyCueSamples CueSampleVerifier
 }
 
 func DefaultDir() (string, error) {
@@ -202,6 +209,10 @@ PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;`, bus
 		return nil, err
 	}
 	if err := s.initExperienceTrial(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.initRecallReview(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -364,11 +375,15 @@ func Validate(d Draft) error {
 
 type rowScanner interface{ Scan(...any) error }
 
-const columns = "id,root_id,previous_id,kind,scope,title,body,origin,source_ref,host,model,session,created_at,current,needs_review"
+// baseColumns is the column list of the schema-2 entries table. The index
+// rebuild runs before additive columns are attached, so it may read only these.
+const baseColumns = "id,root_id,previous_id,kind,scope,title,body,origin,source_ref,host,model,session,created_at,current,needs_review"
+
+const columns = baseColumns + ",recall_state,recall_hits"
 
 func scanEntry(r rowScanner) (Entry, error) {
 	var e Entry
-	err := r.Scan(&e.ID, &e.RootID, &e.PreviousID, &e.Kind, &e.Scope, &e.Title, &e.Body, &e.Origin, &e.SourceRef, &e.Host, &e.Model, &e.Session, &e.CreatedAt, &e.Current, &e.NeedsReview)
+	err := r.Scan(&e.ID, &e.RootID, &e.PreviousID, &e.Kind, &e.Scope, &e.Title, &e.Body, &e.Origin, &e.SourceRef, &e.Host, &e.Model, &e.Session, &e.CreatedAt, &e.Current, &e.NeedsReview, &e.RecallState, &e.RecallHits)
 	e.Links = []Link{}
 	return withIntegrity(e), err
 }
@@ -382,7 +397,7 @@ func (s *Store) Put(ctx context.Context, d Draft, previousID string) (Entry, err
 		return Entry{}, err
 	}
 	id := hex.EncodeToString(b)
-	e := Entry{ID: id, RootID: id, PreviousID: previousID, Kind: d.Kind, Scope: d.Scope, Title: d.Title, Body: d.Body, Origin: d.Origin, SourceRef: d.SourceRef, Host: d.Host, Model: d.Model, Session: d.Session, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Current: true, Links: d.Links}
+	e := Entry{ID: id, RootID: id, PreviousID: previousID, Kind: d.Kind, Scope: d.Scope, Title: d.Title, Body: d.Body, Origin: d.Origin, SourceRef: d.SourceRef, Host: d.Host, Model: d.Model, Session: d.Session, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano), Current: true, Links: d.Links, RecallState: d.recallState}
 	if e.Links == nil {
 		e.Links = []Link{}
 	}
@@ -454,8 +469,14 @@ func (s *Store) Put(ctx context.Context, d Draft, previousID string) (Entry, err
 				if previousID != "" && e.RootID != root {
 					return Entry{}, fmt.Errorf("equivalent experience already exists: %s; inspect before merging lineages", old.ID)
 				}
+				demoted := false
 				// Keep the original evidence while refreshing entry selectors.
 				if d.experienceValidated {
+					// The match rules are what a recall review verified. An alias
+					// update that changes them leaves an admitted record unverified.
+					if (old.RecallState == RecallApproved || old.RecallState == RecallShadow) && cueRulesKey(old.Profile.Experience.Cues) != cueRulesKey(d.Profile.Experience.Cues) {
+						demoted = true
+					}
 					old.Profile.Experience = recognitionUpdate(old.Profile.Experience, d.Profile.Experience)
 				} else {
 					old.Profile.Agreement.Cues = d.Profile.Agreement.Cues
@@ -464,6 +485,12 @@ func (s *Store) Put(ctx context.Context, d Draft, previousID string) (Entry, err
 				profile, _ := json.Marshal(old.Profile)
 				if _, re = tx.ExecContext(ctx, "UPDATE entry_profiles SET profile_json=? WHERE entry_id=?", string(profile), old.ID); re != nil {
 					return Entry{}, re
+				}
+				if demoted {
+					if _, re = tx.ExecContext(ctx, "UPDATE entries SET recall_state=? WHERE id=?", RecallPending, old.ID); re != nil {
+						return Entry{}, re
+					}
+					old.RecallState = RecallPending
 				}
 				if re = indexRecallEntry(ctx, tx, old); re != nil {
 					return Entry{}, re
@@ -570,7 +597,7 @@ func (s *Store) Put(ctx context.Context, d Draft, previousID string) (Entry, err
 			return Entry{}, err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO entries (`+columns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, e.ID, e.RootID, e.PreviousID, e.Kind, e.Scope, e.Title, e.Body, e.Origin, e.SourceRef, e.Host, e.Model, e.Session, e.CreatedAt, e.Current, e.NeedsReview)
+	_, err = tx.ExecContext(ctx, `INSERT INTO entries (`+columns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, e.ID, e.RootID, e.PreviousID, e.Kind, e.Scope, e.Title, e.Body, e.Origin, e.SourceRef, e.Host, e.Model, e.Session, e.CreatedAt, e.Current, e.NeedsReview, e.RecallState, e.RecallHits)
 	if err != nil {
 		return Entry{}, err
 	}
@@ -762,6 +789,8 @@ type Hit struct {
 	Excerpt     string `json:"excerpt"`
 	Origin      string `json:"origin"`
 	NeedsReview bool   `json:"needs_review"`
+	RecallState int    `json:"recall_state"`
+	RecallHits  int    `json:"recall_hits"`
 	CreatedAt   string `json:"created_at"`
 }
 
@@ -805,7 +834,7 @@ func (s *Store) SearchPage(ctx context.Context, in SearchInput) (SearchPage, err
 		// Seek by the exact values used in ORDER BY. Imported history can
 		// carry a legacy timestamp format or an empty timestamp.
 	}
-	q := "SELECT id,kind,scope,title,body,origin,needs_review,created_at FROM entries WHERE current=1 AND (scope=?"
+	q := "SELECT id,kind,scope,title,body,origin,needs_review,recall_state,recall_hits,created_at FROM entries WHERE current=1 AND (scope=?"
 	args := []any{in.Scope}
 	if in.IncludeGlobal && in.Scope != "global" {
 		q += " OR scope='global'"
@@ -830,7 +859,9 @@ func (s *Store) SearchPage(ctx context.Context, in SearchInput) (SearchPage, err
 		// One bounded JSON parameter avoids SQL expression-depth/variable limits
 		// without truncating terms or changing literal OR matching/pagination.
 		encoded, _ := json.Marshal(words)
-		q += " AND EXISTS (SELECT 1 FROM json_each(?) term WHERE instr(lower(title || char(10) || body || char(10) || coalesce((SELECT profile_json FROM entry_profiles p WHERE p.entry_id=entries.id),'')),lower(term.value))>0)"
+		// The admission reason is kept for a review only (memory_read and the
+		// review batch show it); no search reaches it.
+		q += " AND EXISTS (SELECT 1 FROM json_each(?) term WHERE instr(lower(title || char(10) || body || char(10) || coalesce((SELECT CASE WHEN json_valid(p.profile_json) THEN json_remove(p.profile_json,'$.admission') ELSE p.profile_json END FROM entry_profiles p WHERE p.entry_id=entries.id),'')),lower(term.value))>0)"
 		args = append(args, string(encoded))
 	}
 	if in.Cursor != "" {
@@ -848,7 +879,7 @@ func (s *Store) SearchPage(ctx context.Context, in SearchInput) (SearchPage, err
 	for rows.Next() {
 		var h Hit
 		var body string
-		if err = rows.Scan(&h.ID, &h.Kind, &h.Scope, &h.Title, &body, &h.Origin, &h.NeedsReview, &h.CreatedAt); err != nil {
+		if err = rows.Scan(&h.ID, &h.Kind, &h.Scope, &h.Title, &body, &h.Origin, &h.NeedsReview, &h.RecallState, &h.RecallHits, &h.CreatedAt); err != nil {
 			return SearchPage{}, err
 		}
 		h.Excerpt = excerpt(body, words)

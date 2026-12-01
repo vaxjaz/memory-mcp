@@ -16,11 +16,15 @@ import (
 type probeCheckOptions struct {
 	Adapter                                                         Adapter
 	File, Config, Dir, Project, Scope, Server, Session, Expect, Cue string
+	// Out is the doctor's --out: the report goes to that new file instead of stdout.
+	Out string
 }
 
 type probeCheckMatch struct {
 	memory.ExperienceMatch
 	Source string `json:"source"`
+	// RecallStatus says whether a live call would be interrupted by the match.
+	RecallStatus string `json:"recall_status"`
 }
 
 func runProbeCheck(ctx context.Context, o probeCheckOptions) error {
@@ -36,6 +40,9 @@ func runProbeCheck(ctx context.Context, o probeCheckOptions) error {
 	report, err := checkProbe(ctx, store, o, e)
 	if err != nil {
 		return err
+	}
+	if o.Out != "" {
+		return saveDoctorReport(o.Out, report)
 	}
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetIndent("", "  ")
@@ -128,8 +135,15 @@ func checkProbe(ctx context.Context, store *memory.Store, o probeCheckOptions, e
 		expectedEntry = entry.Entry
 		preview := memory.PreviewTriggers(entry.Entry)
 		report["expected"] = map[string]any{"id": o.Expect, "cue_id": o.Cue, "trigger_preview": preview}
-		if entry.Entry.Scope != scope || preview.RecordStatus != "eligible" {
+		// Pending and shadow records keep their cues reviewable, so the replay
+		// goes on and says how far the record is from interrupting.
+		status := preview.RecordStatus
+		if entry.Entry.Scope != scope || status != "eligible" && status != "pending" && status != "shadow" {
 			return result("expected_record_ineligible", "Read the record in the bound scope and check that you are testing its current, active revision.")
+		}
+		if status != "eligible" {
+			report["record_status"] = status
+			report["next"] = "The cue is replayed as written, but this record does not interrupt until a recall review admits it (memory_cleanup, action review_claim)."
 		}
 	}
 	enabled, err := store.ExperienceTrialEnabled(ctx, scope)
@@ -172,7 +186,7 @@ func checkProbe(ctx context.Context, store *memory.Store, o probeCheckOptions, e
 	if rule.inspectionOnly() {
 		return result("inspection_only", "Map an observed field in the tool registration. A selector without fields or observations reports only field metadata.")
 	}
-	r := Runtime{Host: o.Adapter.Name, Store: store, ServerName: o.Server}
+	r := Runtime{Host: o.Adapter.Name, Store: store, ServerName: o.Server, Diagnosis: true}
 	r.attachFacts(ctx, e, scope, probes, input)
 	if o.Expect != "" {
 		checks, err := memory.ExplainCue(expectedEntry, o.Cue, input)
@@ -203,7 +217,7 @@ func checkProbe(ctx context.Context, store *memory.Store, o probeCheckOptions, e
 		if sources[[2]string{item.ID, item.CueID}] {
 			source = "direct"
 		}
-		candidates = append(candidates, probeCheckMatch{ExperienceMatch: item, Source: source})
+		candidates = append(candidates, probeCheckMatch{ExperienceMatch: item, Source: source, RecallStatus: memory.RecallStateName(item.RecallState())})
 	}
 	report["candidates"] = candidates
 	expected := func(items []memory.ExperienceMatch) bool {

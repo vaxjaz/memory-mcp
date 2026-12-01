@@ -12,13 +12,19 @@ import tempfile
 import time
 
 
-def tables_digest(db, tables):
+def tables_digest(db, tables, columns=None):
+    """Logical digest of the given tables. A table named in columns is read
+    through those columns alone, so a later added column does not count."""
+    columns = columns or {}
     digest = hashlib.sha256()
     counts = {}
     for table in sorted(tables):
         quoted = '"' + table.replace('"', '""') + '"'
+        selected = "*"
+        if table in columns:
+            selected = ", ".join('"' + name.replace('"', '""') + '"' for name in columns[table])
         rows = [json.dumps(list(row), ensure_ascii=False, sort_keys=True, default=repr)
-                for row in db.execute("SELECT * FROM " + quoted)]
+                for row in db.execute("SELECT " + selected + " FROM " + quoted)]
         counts[table] = len(rows)
         digest.update((table + "\n" + "\n".join(sorted(rows)) + "\n").encode())
     return digest.hexdigest(), counts
@@ -88,6 +94,8 @@ def main():
             version_before = db.execute("PRAGMA user_version").fetchone()[0]
             tables = [row[0] for row in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+            # The upgrade may add columns to entries; the ones that exist now must survive unchanged.
+            entry_columns = [row[1] for row in db.execute("PRAGMA table_info(entries)")]
             delivered_before = db.execute("SELECT count(*) FROM experience_body_deliveries").fetchone()[0] if "experience_body_deliveries" in tables else 0
             # Only these obsolete/derived runtime/index tables may change. Every
             # other preexisting table, including unknown historical tables,
@@ -101,7 +109,6 @@ def main():
             if explicit:
                 derived.update({"entries", "entry_profiles"})
                 expected_profiles, pending = cue_profiles(db, version_before, target_schema)
-                entry_columns = [row[1] for row in db.execute("PRAGMA table_info(entries)")]
                 selected_columns = ", ".join('"' + name.replace('"', '""') + '"' for name in entry_columns)
                 original_entries = list(db.execute(f"SELECT {selected_columns} FROM entries ORDER BY id"))
                 expected_entries = []
@@ -111,7 +118,7 @@ def main():
                         entry["needs_review"] = 1
                     expected_entries.append(tuple(entry.values()))
             tables = [t for t in tables if t not in derived]
-            before, counts = tables_digest(db, tables)
+            before, counts = tables_digest(db, tables, {"entries": entry_columns})
         rollback = data / "rollback"
         rollback.mkdir()
         shutil.copy2(copied, rollback / "memory.db")
@@ -132,8 +139,27 @@ def main():
         elapsed = (time.perf_counter() - start) * 1000
         status = json.loads(process.stdout)
         with closing(sqlite3.connect(copied)) as db:
-            after, after_counts = tables_digest(db, tables)
+            after, after_counts = tables_digest(db, tables, {"entries": entry_columns})
             assert before == after and counts == after_counts, "source tables changed outside the migration plan"
+            # A later version adds the recall columns. Every existing record must start
+            # from them as it behaved before: state 0, which keeps interrupting. Only the
+            # hit count may differ from zero, and only by what the library itself stored.
+            added_columns = sorted({row[1] for row in db.execute("PRAGMA table_info(entries)")} - set(entry_columns))
+            for name in added_columns:
+                if name == "recall_hits":
+                    # The hit count starts from what the library stored before the
+                    # upgrade, and never from more than that.
+                    stored = db.execute(
+                        "SELECT (SELECT count(*) FROM experience_challenges)"
+                        "+(SELECT count(*) FROM hook_runs WHERE result='experience_probe')").fetchone()[0]
+                    counted = db.execute(f'SELECT coalesce(sum("{name}"),0) FROM entries').fetchone()[0]
+                    assert 0 <= counted <= stored, "the upgrade counted more hits than the library stored"
+                    continue
+                assert db.execute(f'SELECT count(*) FROM entries WHERE "{name}"<>0').fetchone()[0] == 0, \
+                    "the upgrade changed a record's recall state"
+            history_counted = db.execute(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='recall_protocol'").fetchone()[0] == 1 and db.execute(
+                "SELECT coalesce(max(version),0) FROM recall_protocol").fetchone()[0] >= 1
             if explicit:
                 assert list(db.execute(f"SELECT {selected_columns} FROM entries ORDER BY id")) == expected_entries
                 assert cue_profiles(db)[0] == expected_profiles, "unexpected rewrite of profile data"
@@ -150,7 +176,7 @@ def main():
             subprocess.run([str(Path(args.old_binary).resolve()), "status", "--data-dir", str(rollback)],
                            check=True, capture_output=True, text=True, encoding="utf-8")
             with closing(sqlite3.connect(rollback / "memory.db")) as db:
-                restored_digest, restored_counts = tables_digest(db, tables)
+                restored_digest, restored_counts = tables_digest(db, tables, {"entries": entry_columns})
                 assert restored_digest == before and restored_counts == counts
                 if explicit:
                     assert list(db.execute(f"SELECT {selected_columns} FROM entries ORDER BY id")) == original_entries
@@ -164,6 +190,8 @@ def main():
                               body_delivery_count_preserved=delivered_after,
                               input_event_table_available=input_events_available,
                               old_binary_backup_restore_verified=restored,
+                              added_entries_columns=added_columns,
+                              recall_history_counted=history_counted,
                               migration_ms=round(elapsed, 1))
         if explicit:
             result["cue_schema_migration"] = True

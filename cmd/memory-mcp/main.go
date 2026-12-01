@@ -17,9 +17,30 @@ import (
 	"github.com/vaxjaz/memory-mcp/internal/server"
 )
 
-// version may be supplied by the release linker; source builds use VERSION.
+// version, buildCommit and buildTree may be supplied by the release linker;
+// source builds use VERSION and report the rest as unknown. buildDirty is
+// "true" when the packaging helper built an uncommitted tree.
 var version string
 var buildCommit string
+var buildTree string
+var buildDirty string
+
+const unknownSource = "unknown (unpackaged source build)"
+
+// buildInfo identifies the build for anything that checks which program is
+// installed. A build from an uncommitted tree shares its commit with every
+// other build of that commit; source_tree is what tells such builds apart.
+func buildInfo(buildVersion string) map[string]any {
+	commit, tree := buildCommit, buildTree
+	if commit == "" {
+		commit = unknownSource
+	}
+	if tree == "" {
+		tree = unknownSource
+	}
+	return map[string]any{"version": buildVersion, "schema_version": memory.SchemaVersion,
+		"source_commit": commit, "source_tree": tree, "source_dirty": buildDirty == "true"}
+}
 
 //go:embed VERSION
 var sourceVersion string
@@ -58,11 +79,7 @@ func run(args []string) error {
 		return nil
 	}
 	if args[0] == "build-info" {
-		commit := buildCommit
-		if commit == "" {
-			commit = "unknown (unpackaged source build)"
-		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"version": buildVersion, "source_commit": commit, "schema_version": memory.SchemaVersion})
+		return json.NewEncoder(os.Stdout).Encode(buildInfo(buildVersion))
 	}
 	if args[0] == "guide" {
 		fs := flag.NewFlagSet("guide", flag.ContinueOnError)
@@ -86,7 +103,7 @@ func run(args []string) error {
 	}
 	cmd := args[0]
 	if cmd == "diagnose" {
-		return diagnose(args[1:], buildVersion, buildCommit)
+		return diagnose(args[1:], buildInfo(buildVersion))
 	}
 	if cmd == "setup" || cmd == "hook" || cmd == "doctor" || cmd == "adapters" {
 		return hooks.Run(context.Background(), args)

@@ -62,6 +62,9 @@ type Runtime struct {
 	Host       string
 	Store      *memory.Store
 	ServerName string
+	// Diagnosis is set by doctor --probe. A replay then also matches records
+	// that wait for their review and reports each candidate's recall state.
+	Diagnosis bool
 }
 
 func (e *Event) normalizeAgentSession() {
@@ -74,15 +77,30 @@ func (e *Event) normalizeAgentSession() {
 	}
 }
 
+// knownEvent reports whether this adapter's host sends an event the service
+// handles. ZCode alone sends a failure event and a permission event.
+func knownEvent(host, name string) bool {
+	switch name {
+	case "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse":
+		return true
+	case "PostToolUseFailure", "PermissionRequest":
+		return host == "zcode"
+	}
+	return false
+}
+
 func (r Runtime) Handle(ctx context.Context, e Event) (map[string]any, error) {
 	e.normalizeAgentSession()
 	empty := map[string]any{}
-	if e.Name != "SessionStart" && e.Name != "UserPromptSubmit" && e.Name != "PreToolUse" && e.Name != "PostToolUse" && !(r.host() == "zcode" && e.Name == "PostToolUseFailure") {
+	if !knownEvent(r.host(), e.Name) {
 		return empty, nil
 	}
 	scope, err := r.Store.HookResolve(ctx, e.CWD)
 	if err != nil {
 		return empty, nil
+	}
+	if e.Name == "PermissionRequest" {
+		return r.permission(ctx, e, scope)
 	}
 	return r.experience(ctx, e, scope)
 }

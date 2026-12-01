@@ -1,6 +1,6 @@
 # memory-mcp 接口参考
 
-适用：0.6.4，集成协议 13。本文件与程序逐项核对，由验收脚本保证：`scripts/check_scenarios.py` 读出程序的接口定义和命令行帮助，检查这里列出的每个参数、每个必填标记、每个命令行参数都与程序一致，多一个少一个都算失败。
+适用：0.6.4，集成协议 14。本文件与程序逐项核对，由验收脚本保证：`scripts/check_scenarios.py` 读出程序的接口定义和命令行帮助，检查这里列出的每个参数、每个必填标记、每个命令行参数都与程序一致，多一个少一个都算失败。
 
 ## 约定
 
@@ -19,7 +19,7 @@
 | R 召回 | `memory_search` | 字面关键词检索，只列出不排序 |
 | R 召回 | `memory_read` | 按 ID 读一条记录或它的某个历史版本 |
 | R 召回 | hook 事件 | 工具调用时自动触发；查询结果回执 |
-| 维护 | `memory_cleanup` | 可撤销的清理与提醒周期 |
+| 维护 | `memory_cleanup` | 可撤销的清理、提醒周期和召回复审 |
 | 自描述 | `memory_bootstrap` | 返回工作流说明和内嵌指南 |
 
 ## W(x) 写入判断
@@ -45,14 +45,21 @@
 | `experience.evidence[].path` | 字符串 | `kind` 为 `code` 时必填：绑定工作区里存在的文件 |
 | `experience.evidence[].symbol` | 字符串 | `code` 证据的符号位置，只是定位，不证明语义 |
 | `experience.evidence[].sha256` | 字符串 | 给出后期望文件内容一致，防止源码已变 |
-| `experience.cues` | 数组，必填 | 触发规则，随写入一起提交。写法见内嵌指南的 cue 手册 |
+| `experience.cues` | 数组 | 触发规则，可以随写入提交，也可以留给之后的复审设计。写法见内嵌指南的 cue 手册 |
 | `experience.cues[].cue_id` | 字符串，必填 | 小写字母开头，最长 48 个 `[a-z0-9_]`，同一条记录内唯一 |
 | `experience.cues[].label` | 字符串，必填，≤24 字 | 简短标签 |
 | `experience.cues[].text` | 字符串 | 经验不填，填了会被拒绝。提醒引用的是正文 |
 | `experience.cues[].evidence_refs` | 字符串数组，必填，1–3 条 | 逐字引用本次 `experience.evidence[].reference` |
-| `experience.cues[].matches` | 数组，必填 | 匹配表达式，任意一条成立即触发；全部表达式合计 1–12 个入口词 |
+| `experience.cues[].matches` | 数组，必填 | 匹配表达式，任意一条成立即命中；全部表达式合计 1–12 个入口词 |
+| `experience.cues[].samples` | 对象 | 这条规则有多宽的两个真实调用。写入时可省；复审判 `recall` 时必须给 |
+| `experience.cues[].samples.hit` | 对象，必填 | 一次该提醒的工具调用：规则必须命中 |
+| `experience.cues[].samples.hit.tool_name` | 字符串，必填 | 工具名，原样；MCP 工具写成 `mcp__服务名__工具名` |
+| `experience.cues[].samples.hit.tool_input` | 对象，必填 | 这次调用的入参 |
+| `experience.cues[].samples.miss` | 对象，必填 | 同一个工具上一次相似但不该提醒的调用：规则必须不命中 |
+| `experience.cues[].samples.miss.tool_name` | 字符串，必填 | 与 `hit` 相同的工具 |
+| `experience.cues[].samples.miss.tool_input` | 对象，必填 | 这次调用的入参 |
 | `experience.object_id_prefixes` | 字符串数组 | 只用于同一输入的业务结果关联，不影响直接触发和检索 |
-| `admission` | 对象 | 说明这条经验会改变以后的哪个判断 |
+| `admission` | 对象 | 说明这条经验会改变以后的哪个判断。随记录保存，只有 `memory_read` 和复审批次读得到，检索搜不到 |
 | `admission.future_decision` | 字符串，必填，1–240 字 | 同样情况再出现时，这条经验会改变的具体判断 |
 | `admission.evidence_ref` | 字符串，必填 | 逐字等于本次某一条 `experience.evidence[].reference` |
 | `request_id` | 字符串 | 同一份内容重试时沿用同一个值：返回原收据，不重复写入；同值换内容会报冲突 |
@@ -66,6 +73,8 @@
 | `cursor` | 字符串 | 候选分多页时，取上一页的 `next_cursor` 看下一页，草案保持不变 |
 
 **返回。** 写入成功返回 `id`、`root_id`、`indexed`、`reused`（同一 `request_id` 重试得到原收据）、`body_sha256`、`trigger_preview`（这条记录靠哪些入口词触发、当前能否触发）和 `notice`。
+
+**写入之后。** 新记录和每个新版本都是待审（`trigger_preview.record_status` 为 `pending`）：可以读到，但不会提醒。要能提醒，须由召回复审判定，见下面「召回复审」一节。只加入口词、不改正文的修订保留原版本；规则没变时保留原来的召回状态，规则变了也回到待审。
 
 **什么时候会要求先比对。** 草案和本项目已有记录之间，只要有下列一种关系，第一次调用就不写入，返回 `status: "needs_comparison"`、`candidates`（每条带 `id`、`root_id`、`experience` 和命中原因 `matched_on`）、`comparison_token` 和预填好的 `resolution_template`：
 
@@ -105,6 +114,13 @@
 | `agreement.cues[].text` | 字符串，必填，≤160 字 | 这条 cue 引用的已确认原句 |
 | `agreement.cues[].evidence_refs` | 字符串数组，必填，1–3 条 | 逐字引用本次 `agreement.evidence[].reference` |
 | `agreement.cues[].matches` | 数组，必填 | 匹配表达式，同经验 |
+| `agreement.cues[].samples` | 对象 | 两个真实调用。约定不需要复审，这一项只是保存 |
+| `agreement.cues[].samples.hit` | 对象，必填 | 一次该提醒的调用 |
+| `agreement.cues[].samples.hit.tool_name` | 字符串，必填 | 工具名，原样 |
+| `agreement.cues[].samples.hit.tool_input` | 对象，必填 | 这次调用的入参 |
+| `agreement.cues[].samples.miss` | 对象，必填 | 同一个工具上一次相似但不该提醒的调用 |
+| `agreement.cues[].samples.miss.tool_name` | 字符串，必填 | 与 `hit` 相同的工具 |
+| `agreement.cues[].samples.miss.tool_input` | 对象，必填 | 这次调用的入参 |
 | `agreement.object_id_prefixes` | 字符串数组 | 同一输入结果关联用的对象标识前缀 |
 | `request_id` | 字符串 | 同一份内容重试时沿用 |
 | `previous_id` | 字符串 | 修订时填被修订约定的当前完整 ID，并发送完整的新内容 |
@@ -129,7 +145,7 @@
 | `cursor` | 字符串 | 查询和结果都没变时，取上一页的 `next_cursor` 看下一页 |
 | `challenge_id` | 字符串 | hook 实际下发过的触发凭证。自己主动检索时不要带 |
 
-**返回。** `items`、`has_more`、`next_cursor`、`dropped_terms`、`query_count`、`receipt_id`、`candidate_states`（候选各自的送达状态）、`challenge_outcome`（这次凭证是否被应答）、`maintenance_due`（是否到了清理提醒）和 `notice`。每一项含 `id`、`root_id`、`title`、`source_kind`（`experience`、`agreement_reference` 或 `legacy_evidence`）、正文和匹配到的查询与词。整段响应不超过 8 KiB，装不下就分页，不截断正文。
+**返回。** `items`、`has_more`、`next_cursor`、`dropped_terms`、`query_count`、`receipt_id`、`candidate_states`（候选各自的送达状态）、`challenge_outcome`（这次凭证是否被应答）、`maintenance_due`（是否到了清理提醒）和 `notice`。每一项含 `id`、`root_id`、`title`、`source_kind`（`experience`、`agreement_reference` 或 `legacy_evidence`）、正文、`recall_state` 和 `recall_status`（`pending` 待审、`shadow` 只记命中、`approved` 可提醒、`silent` 不提醒、空串是升级前写入的存量），以及匹配到的查询与词。允许提醒的记录排在前面。整段响应不超过 8 KiB，装不下就分页，不截断正文。
 
 **会被丢弃的词。** 中文按相邻两字索引，所以单个汉字、或拆开后只剩单字符的词（如 `0.6.4`）检索不了。这类词被丢弃并列在 `dropped_terms` 里，所以不要把单字当成必须命中的条件；一组查询的词全被丢弃时才报错。
 
@@ -151,7 +167,7 @@
 | `needs_review` | 布尔 | 只看源码已变化待复核的记录；`false` 反选 |
 | `include_events` | 布尔 | 同时列出原始 hook 事件。默认隐藏，避免把采集到的对话当成业务决定 |
 
-**返回。** `results`（每条含 `id`、`kind`、`scope`、`title`、`excerpt`、`origin`、`needs_review`、`created_at`）、`has_more`、`next_cursor`。
+**返回。** `results`（每条含 `id`、`kind`、`scope`、`title`、`excerpt`、`origin`、`needs_review`、`recall_state`、`created_at`）、`has_more`、`next_cursor`。
 
 ### `memory_read(id*, reference_cursor?)`
 
@@ -162,7 +178,7 @@
 | `id` | 字符串 | 记录的完整 ID，或它某个历史版本的 ID |
 | `reference_cursor` | 字符串 | 上一页的 `references_next_cursor`，用来看下一页引用它的记录 |
 
-**返回。** `entry`、`current_id`、`effective_current_id`、`referenced_by`、`references_has_more`、`references_next_cursor`。`entry.previous_id` 指向被它替换的上一版，沿它可以读回整条修订链；`entry.current` 说明这一版是否仍是当前版本。
+**返回。** `entry`、`current_id`、`effective_current_id`、`referenced_by`、`references_has_more`、`references_next_cursor`。`entry.previous_id` 指向被它替换的上一版，沿它可以读回整条修订链；`entry.current` 说明这一版是否仍是当前版本；`entry.recall_state` 是召回状态；`entry.profile.admission` 是写入时给出的理由。
 
 ### `memory_bootstrap()`
 
@@ -176,19 +192,24 @@
 | --- | --- | --- |
 | `PreToolUse(cwd*, session_id*, tool_name*, tool_input*, tool_use_id?)` | 当前目录、会话、工具名和入参 | 通常不返回。命中一条正文还没交付过的规则时返回 `decision: "block"` 和带 `challenge_id` 的说明，agent 用它调用 `memory_experience_lookup` 后重试 |
 | `PostToolUse(…, tool_response)` | 同上，外加工具结果 | 不返回。查询工具的成功结果在这里被记为送达 |
-| `SessionStart`、`UserPromptSubmit` | 会话开始或用户输入 | 可选的附加上下文，例如融合提示或清理提醒 |
+| `SessionStart`、`UserPromptSubmit` | 会话开始或用户输入 | 可选的附加上下文，例如融合提示、清理提醒，或本项目有待复审记录时的一段复审提醒（带领取码，见「召回复审」） |
+| `PermissionRequest`（仅 ZCode） | 请求授权的工具名和入参 | 复审窗口的打开和它份内的工作返回 `decision: "approve"`；复审窗口里其余的请求返回 `decision: "block"` 和给模型的理由，不弹给用户；不在复审窗口里的请求一律不返回，照常问用户 |
+
+**只有允许提醒的记录才会拦截。** 新写入的记录是待审，不拦截；复审通过后先进影子（只记命中）、再由第二次复审放行。一个会话里硬拦截有上限（默认 5 次），超过后同一记录只在附加上下文里提示一次，不再拦截。复审窗口自己不会被拦截。
+
+**`PermissionRequest` 放行的范围。** 只有三类：首条消息以 `记忆复审` 开头的 `CreateSession`（带着本项目签发的领取码；或者不带领取码、由服务现场签发）；复审窗口调用 `memory_cleanup` 的 `review_claim`（带领取码，主动复审的窗口不带）；已被绑定的复审窗口调用另外三个复审动作和只读的记忆工具。写入工具、Shell、其它工具、别的会话，一律不替用户决定。开窗口的那个会话不能自己领复审，复审过的会话不能再开复审窗口；没有窗口被打开时，任何会话不带领取码都领不到复审。复审窗口里，上列之外的请求（Shell 命令、写文件、写入工具、清理步骤、再开窗口等）直接拒绝，理由返回给模型，所以复审窗口不会停在授权上；别的会话里这些请求照常问用户。
 
 一次调用会不会被扫描，由 `tool-probes.json` 里该项目的规则决定，详见内嵌指南的 Register 一节。到了 hook 但没被扫描的调用，在 `doctor --session` 里留一行 `probe_skipped` 及原因，不记入参内容。
 
 ## 维护
 
-### `memory_cleanup(action*, scope*, cursor?, operations?, plan_id?, purpose?, approval_quote?, request_id?, approval_source_id?, defer_changes?, entry_id?, source_ids?, note?, policy?)`
+### `memory_cleanup(action*, scope*, cursor?, operations?, plan_id?, purpose?, approval_quote?, request_id?, approval_source_id?, defer_changes?, entry_id?, source_ids?, note?, policy?, review_code?, decisions?)`
 
-按 `action` 返回 `inventory`、`plan`、`maintenance` 或 `approval_source_id`，以及 `done` 和 `notice`。
+按 `action` 返回 `inventory`、`plan`、`maintenance`、`approval_source_id`，或复审的 `batch`、`review`、`recall_stats`，以及 `done` 和 `notice`。
 
 | 参数 | 类型 | 用于 | 说明 |
 | --- | --- | --- | --- |
-| `action` | 字符串 | 全部 | `inspect`、`preview`、`confirm`、`apply`、`undo`、`read_plan`、`defer`、`acknowledge`、`configure`、`recheck_sources` |
+| `action` | 字符串 | 全部 | 清理：`inspect`、`preview`、`confirm`、`apply`、`undo`、`read_plan`、`defer`、`acknowledge`、`configure`、`recheck_sources`。复审：`review_claim`、`review_submit`、`review_stats`、`review_release` |
 | `scope` | 字符串 | 全部 | 项目范围 |
 | `cursor` | 字符串 | `inspect` | 上一页的 `inventory.next_cursor` |
 | `operations` | 数组 | `preview` | 提议的操作 |
@@ -214,12 +235,56 @@
 | `policy.enabled` | 布尔，必填 | `configure` | `false` 关闭提醒 |
 | `policy.repeating` | 布尔，必填 | `configure` | `true` 每隔 N 条提醒；`false` 再过 N 条只提醒一次 |
 | `policy.source_id` | 字符串，必填 | `configure` | `confirm` 且 `purpose` 为 `configure` 所返回的 `approval_source_id` |
+| `review_code` | 字符串 | `review_claim`、`review_submit`、`review_release` | 会话开头提醒给出的领取码，十五分钟不用就失效。`review_claim` 不带它时，接手本项目正在进行的复审，主动复审的窗口这样领取 |
+| `decisions` | 数组，1–5 条 | `review_submit` | 这一批的判定，每条记录一条；任何一条不合格，整批都不保存 |
+| `decisions[].entry_id` | 字符串，必填 | `review_submit` | 这一批里一条记录的当前 ID |
+| `decisions[].verdict` | 字符串，必填 | `review_submit` | `recall` 值得提醒；`silent` 不值得，记录保持可读；`unverified` 现在判不了，留待下次 |
+| `decisions[].evidence` | 数组 | `review_submit` | `recall` 必填：支持这条事实及其适用范围的外部证据 |
+| `decisions[].evidence[].reference` | 字符串，必填 | `review_submit` | 证据定位：提交号、记录 ID、消息 ID 或文档 |
+| `decisions[].evidence[].supports` | 字符串，必填 | `review_submit` | 这条证据确立了什么 |
+| `decisions[].evidence[].scope` | 字符串 | `review_submit` | 观察时的对象、环境或时间 |
+| `decisions[].non_derivable` | 字符串，≤480 字 | `review_submit` | `recall` 必填：哪一部分当时从代码里推不出来 |
+| `decisions[].changes` | 字符串，≤480 字 | `review_submit` | `recall` 必填：知道以后会改变哪个检查、选择或结论。`silent` 要在这里或 `non_derivable` 写原因 |
+| `decisions[].session_ref` | 对象 | `review_submit` | 事情发生在哪次会话。只存 ID，全文留在宿主 |
+| `decisions[].session_ref.session_id` | 字符串 | `review_submit` | 会话 ID |
+| `decisions[].session_ref.message_id` | 字符串 | `review_submit` | 该会话里的消息 ID |
+| `decisions[].cues` | 数组 | `review_submit` | `recall` 必填：召回规则，每条带样本；替换记录原有的规则 |
+| `decisions[].cues[].cue_id` | 字符串，必填 | `review_submit` | 同经验的 cue |
+| `decisions[].cues[].label` | 字符串，必填 | `review_submit` | 同经验的 cue |
+| `decisions[].cues[].text` | 字符串 | `review_submit` | 不填 |
+| `decisions[].cues[].evidence_refs` | 字符串数组，必填 | `review_submit` | 逐字引用这条记录的证据定位 |
+| `decisions[].cues[].matches` | 数组，必填 | `review_submit` | 匹配表达式，同经验的 cue |
+| `decisions[].cues[].samples` | 对象 | `review_submit` | `recall` 必须给：规则有多宽的两个真实调用，程序按本项目的工具规则回放 |
+| `decisions[].cues[].samples.hit` | 对象，必填 | `review_submit` | 一次该提醒的调用：规则必须命中 |
+| `decisions[].cues[].samples.hit.tool_name` | 字符串，必填 | `review_submit` | 工具名，原样 |
+| `decisions[].cues[].samples.hit.tool_input` | 对象，必填 | `review_submit` | 这次调用的入参 |
+| `decisions[].cues[].samples.miss` | 对象，必填 | `review_submit` | 同一个工具上一次相似但不该提醒的调用：规则必须不命中 |
+| `decisions[].cues[].samples.miss.tool_name` | 字符串，必填 | `review_submit` | 与 `hit` 相同的工具 |
+| `decisions[].cues[].samples.miss.tool_input` | 对象，必填 | `review_submit` | 这次调用的入参 |
 
 **顺序。** `inspect` 查看 → `preview` 生成计划并得到 `plan.id`（此时什么都没改）→ 给用户看受影响的记录、保留和失去的内容、原因和未知 → `confirm` 登记用户对这份预览的批准，得到 `approval_source_id` → `apply` 执行。要撤销：再次 `confirm`（`purpose: "undo"`）后调用 `undo`。
 
 **提醒周期。** 每存入一条经验计一次，默认每 100 条提醒一次，可重复。`defer` 推迟，`acknowledge` 重新计数。要改周期或关闭：先 `confirm`（`purpose: "configure"`，`approval_quote` 是用户的指令），再 `configure`（`policy.source_id` 填它返回的 ID）。
 
 **步骤写错时会怎样。** 每种情况都被拒绝，并用一句话说明缺什么、下一步该做什么：没有 `plan_id`；`plan_id` 不存在；计划还没被批准就 `apply`；还没 `apply` 就 `undo`；`purpose` 与计划状态不符；改提醒周期时 `source_id` 不是一次确认。
+
+#### 召回复审
+
+复审决定一条经验能不能提醒。它由宿主自己做，不需要用户批准；用户在平时使用中的纠偏照常进行。
+
+**怎么开始。** 会话开头有待复审的记录时，`SessionStart` 的附加上下文里有一段提醒和一段开窗用的首条消息（`记忆复审 领取码 <32 位十六进制>`）。在独立的新窗口里发这段消息，窗口调用 `review_claim` 领取这一批。没有提醒时也可以主动要求：在同一个项目里新开一个窗口，首条消息以 `记忆复审` 开头并说明是来做复审的，服务为它签发领取码并放行。不要在工作会话里调用 `review_claim`：那个调用不会被放行，复审也应当在窗口里做。同一项目同一时间只有一个复审；领取码十五分钟内没有复审调用就释放，记录回到队列。
+
+**`review_claim`。** 返回 `batch`：`code`、`round`、`lease_until`、`complete`、`procedure`（复审步骤）和 `items`。每条含 `id`、`title`、`recall_status`、`recall_hits`、`created_at`、`future_decision`（写入时给的理由）、`experience`（正文和证据）、`cues`（现有规则）和 `matches`（它命中过的调用）。一批最多 5 条；这一批全部交回后再调用一次，领下一批，直到 `complete` 为真。一个复审窗口一共最多处理 20 条。
+
+**`review_submit`。** 每条记录三种判定。`recall`：写清三项（外部证据、从代码推不出的部分、会改变的动作），并给出规则和样本。样本按本项目的工具规则回放：`hit` 必须命中，`miss` 必须不命中，两者必须是同一个工具；带「上一个工具结果」条件的规则没法用样本验证。任何一条不合格，整批退回，什么都不保存。`silent`：不值得提醒，写明原因。`unverified`：现在判不了，什么都不改；同一条记录两次 `unverified` 之后排到队尾。
+
+**判定之后。** 存量记录（升级前写入的）判 `recall` 直接放行，它们的命中情况是已知的。新记录判 `recall` 后先进影子：规则参与匹配、命中被计数，但不提醒。下一次复审会连同它的命中场景一起给出，再判一次 `recall` 才放行。`silent` 之后的记录不再参与匹配。
+
+**排队。** 先是仍然会提醒、近期有命中的存量记录（命中多的在前）；然后是待审的记录（写入早的在前）；最后是影子记录。只有管理状态为 active 的记录入队：被清理归档或被新记录取代的记录不会再提醒，复审它们没有作用，也不占复审窗口的名额。领取码签发之后才被归档的记录，在窗口下一次领取时从领取码里去掉，复审照常收尾。
+
+**`review_stats`。** 返回 `recall_stats`：各状态的条数（`pending`、`shadow`、`admitted`、`silent`、`legacy_with_hits`）、`inactive`（已归档或被取代、否则会入队的记录数）、`active_claim`（进行中的复审）、`hard_block_cap`（每个会话的硬提醒上限）、`records`（每条记录的命中次数、拦截次数和涉及会话数）和 `entrances`（按工具和入口统计的命中，含结果：命中后是拦截、短提醒还是只记录）。各计数和 `records` 只含 active 记录，`inactive` 单独计数。事件日志只保留最近的两万行，统计覆盖的是这段近期。
+
+**`review_release`。** 提前结束复审，剩下的记录留给下一次会话开头。
 
 ## 命令行
 
@@ -240,7 +305,7 @@
 | `diagnose` | `--data-dir DIR [--entry-id ID] [--scope project:ID] [--probe-ids ID,ID] [--out FILE]` | 只读的元数据和链接诊断，不修复。`--data-dir` 必须显式给 |
 | `guide` | 无 | 打印内嵌指南，与 `memory_bootstrap` 返回的是同一份 |
 | `config` | 无 | 打印一段可直接使用的 MCP 配置 |
-| `version`、`build-info` | 无 | 版本；以及版本、库格式版本和确切的源码提交号 |
+| `version`、`build-info` | 无 | 版本；以及版本、库格式版本、源码提交号（`source_commit`）、实际构建的源码树（`source_tree`）和构建时是否有未提交改动（`source_dirty`）。从带未提交改动的工作区打出的包，提交号相同而源码树不同；区分这类包要比 `source_tree` 或版本号，只比提交号分不出。`diagnose` 的报告带同样的构建信息 |
 
 `--data-dir` 省略时取环境变量 `MEMORY_MCP_DATA_DIR`，再省略取平台默认目录。`--host` 取 `zcode`、`codex`、`qoder` 或 `qoder-ide`，指实际使用的客户端，不是模型名。`--server-name` 默认 `decision-memory`。
 
@@ -255,14 +320,14 @@
 | 用法 | 作用 |
 | --- | --- |
 | 基本检查 | 看 `configuration_consistent`、`split_executables`、`probe_config_valid`、`probe_surface`、`probe_matcher_mismatches`、`unreachable_cues`、`wakeup_enabled`、`bindings` |
-| 加 `--scope project:ID` | 附带这个项目的记录数、生效的工具规则、永远触发不了的规则和提醒状态 |
-| 加 `--probe EVENT.json` | 用一段事件样本模拟一次工具调用，看会不会触发、不触发是哪个字段、什么原因。`-` 表示从标准输入读 |
+| 加 `--scope project:ID` | 附带这个项目的记录数（`experience_index`：允许提醒的 `eligible_cases`，等待复审的 `pending_cases`、`shadow_cases`，保持安静的 `silent_cases`）、生效的工具规则、永远触发不了的规则和提醒状态 |
+| 加 `--probe EVENT.json` | 用一段事件样本模拟一次工具调用，看会不会命中、不命中是哪个字段、什么原因。候选各带 `recall_status`：待审和影子的记录即使命中也不提醒，报告的 `record_status` 会说明。`-` 表示从标准输入读 |
 | 加 `--expect RECORD_ID --expect-cue CUE_ID` | 配合 `--probe`，指定要检查的记录和规则 |
 | 加 `--session SESSION_ID` | 看某个会话最近的事件，包括没被扫描的调用（`probe_skipped`）和查询回执 |
 | 加 `--challenge ID` | 看一次触发的送达状态。与 `--probe` 不能同时用 |
 | 加 `--reviews` | 配合 `--scope`，附带待复核的记录 |
 | 加 `--check-text` | 检查存储的文本有没有编码损坏 |
-| 加 `--out FILE` | 把完整报告写进新文件，屏幕上只显示路径，避免输出被截断 |
+| 加 `--out FILE` | 把报告写进一个新文件，屏幕上只显示路径，避免输出被截断。完整报告、`--challenge` 和 `--probe` 的报告都适用；已有的文件不会被覆盖 |
 
 `--host` 省略时 `doctor` 按 `zcode` 检查，用别的客户端必须写明。`--probe` 的样本里没有 `cwd` 时必须给 `--project`，程序不会用当前终端的目录去猜。
 

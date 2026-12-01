@@ -33,6 +33,7 @@ func TestReviewDirectDeliveredMatchCannotHideObservedUndeliveredExperience(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
+	admitForDelivery(t, s, second.ID)
 	post := event("PostToolUse", p, "review-mixed", "")
 	post.TurnID = "t1"
 	post.Tool = "mcp__office__get_ticket"

@@ -415,7 +415,8 @@ func Setup(ctx context.Context, o SetupOptions) (map[string]any, error) {
 	if installExperienceHooks {
 		installedEvents = append(installedEvents, "PreToolUse", "PostToolUse")
 		if o.Host == "zcode" {
-			installedEvents = append(installedEvents, "PostToolUseFailure")
+			// The permission event lets a recall review window run unattended.
+			installedEvents = append(installedEvents, "PostToolUseFailure", "PermissionRequest")
 		}
 	}
 	for _, event := range installedEvents {
@@ -432,6 +433,9 @@ func Setup(ctx context.Context, o SetupOptions) (map[string]any, error) {
 		if event == "PostToolUseFailure" {
 			group["matcher"] = probes.failureMatcher(name)
 		}
+		if event == "PermissionRequest" {
+			group["matcher"] = permissionToolMatcher(name)
+		}
 		existing, _ := events[event].([]any)
 		events[event] = append(existing, group)
 	}
@@ -444,7 +448,7 @@ func Setup(ctx context.Context, o SetupOptions) (map[string]any, error) {
 		entry["enabled"] = true
 	}
 	servers[name] = entry
-	report := map[string]any{"config": o.Config, "workflow": "verified_experience", "data_dir": o.DataDir, "project": o.Project, "scope": o.Scope, "mcp_server": name, "host_event_verified": false, "restart_required": true, "dry_run": o.DryRun, "wakeup_enabled": desiredTrial, "experience_hooks_installed": installExperienceHooks}
+	report := map[string]any{"config": o.Config, "workflow": "verified_experience", "data_dir": o.DataDir, "project": o.Project, "scope": o.Scope, "mcp_server": name, "host_event_verified": false, "restart_required": true, "dry_run": o.DryRun, "wakeup_enabled": desiredTrial, "experience_hooks_installed": installExperienceHooks, "review_permission_hook": o.Host == "zcode" && installExperienceHooks}
 	report["host"] = o.Host
 	report["hook_trust_required"] = adapter.RequiresTrust
 	report["hooks_config"] = adapter.DefaultHooks(o.Config)

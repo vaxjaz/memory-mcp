@@ -120,7 +120,7 @@ func (s *Store) ObserveExperienceLookup(ctx context.Context, host, scope, sessio
 		// A retired/revised page is historical material, never a permit for the new
 		// version. Old-context late results remain attached to their PreToolUse.
 		var valid int
-		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM entries WHERE id=? AND root_id=? AND scope=? AND current=1 AND needs_review=0 AND NOT EXISTS(SELECT 1 FROM managed_entries m WHERE m.root_id=entries.root_id AND m.state<>'active')`, item.ID, item.RootID, scope).Scan(&valid); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT count(*) FROM entries WHERE id=? AND root_id=? AND scope=? AND current=1 AND needs_review=0 AND recall_state IN (0,3) AND NOT EXISTS(SELECT 1 FROM managed_entries m WHERE m.root_id=entries.root_id AND m.state<>'active')`, item.ID, item.RootID, scope).Scan(&valid); err != nil {
 			return err
 		}
 		if valid == 0 {

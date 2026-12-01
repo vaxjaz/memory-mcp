@@ -15,22 +15,27 @@ func indexExperienceEntrances(ctx context.Context, tx *sql.Tx, e Entry) error {
 		return err
 	}
 	cues := entryCues(e)
-	if len(cues) == 0 {
-		return nil
-	}
-	if e.Current {
+	// The exact-duplicate key belongs to the entry, not to its cues. A rebuild
+	// clears every key first, so an entry without cues must not return before
+	// its key is written again.
+	if e.Current && e.Profile != nil {
 		var key string
 		if e.Profile.Experience != nil {
 			key = experienceKey(e.Profile.Experience)
-		} else {
+		} else if e.Profile.Agreement != nil {
 			key = agreementKey(e.Profile.Agreement)
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM experience_keys WHERE scope=? AND root_id=?", e.Scope, e.RootID); err != nil {
-			return err
+		if key != "" {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM experience_keys WHERE scope=? AND root_id=?", e.Scope, e.RootID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO experience_keys VALUES(?,?,?)", e.Scope, key, e.RootID); err != nil {
+				return err
+			}
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO experience_keys VALUES(?,?,?)", e.Scope, key, e.RootID); err != nil {
-			return err
-		}
+	}
+	if len(cues) == 0 {
+		return nil
 	}
 	for _, c := range cues {
 		index := 0
@@ -62,7 +67,20 @@ func (s *Store) MatchExperiences(ctx context.Context, scope string, clues ...str
 	return s.MatchToolInput(ctx, scope, &input)
 }
 
+// MatchToolInput returns what a live tool call matches. Pending and silent
+// records never match: they are not admitted to interrupt.
 func (s *Store) MatchToolInput(ctx context.Context, scope string, input *matching.Input) ([]ExperienceMatch, error) {
+	return s.matchToolInput(ctx, scope, input, false)
+}
+
+// MatchToolInputForDiagnosis also matches pending records, so a replay can
+// show whether a cue that waits for its review would fire. Each match carries
+// the recall state of its record.
+func (s *Store) MatchToolInputForDiagnosis(ctx context.Context, scope string, input *matching.Input) ([]ExperienceMatch, error) {
+	return s.matchToolInput(ctx, scope, input, true)
+}
+
+func (s *Store) matchToolInput(ctx context.Context, scope string, input *matching.Input, diagnosis bool) ([]ExperienceMatch, error) {
 	var clues []string
 	for _, text := range input.Texts {
 		clues = append(clues, text.Value)
@@ -73,10 +91,16 @@ func (s *Store) MatchToolInput(ctx context.Context, scope string, input *matchin
 	if tool, ok := input.Fields["tool"].(string); ok {
 		clues = append(clues, tool)
 	}
+	states := "(2,3,0)"
+	if diagnosis {
+		states = "(0,1,2,3)"
+	}
 	var out []ExperienceMatch
 	// Prefilter once. Only the exact check against individual fields can
 	// confirm an entrance; the combined prefilter may overselect candidates.
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT a.entry_id FROM experience_entrances a JOIN entries e ON e.id=a.entry_id WHERE a.scope=? AND e.current=1 AND e.needs_review=0 AND instr(?,a.match_key)>0 ORDER BY a.entry_id LIMIT 2001`, scope, humanSignalKey(normalizedResource(strings.Join(clues, " "))))
+	// Pending and silent experiences stay out of the wake-up index; shadow
+	// entries match so their hits can be counted, and are split by the hook.
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT a.entry_id FROM experience_entrances a JOIN entries e ON e.id=a.entry_id WHERE a.scope=? AND e.current=1 AND e.needs_review=0 AND e.recall_state IN `+states+` AND instr(?,a.match_key)>0 ORDER BY a.entry_id LIMIT 2001`, scope, humanSignalKey(normalizedResource(strings.Join(clues, " "))))
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +127,7 @@ func (s *Store) MatchToolInput(ctx context.Context, scope string, input *matchin
 			return nil, er
 		}
 		e := r.Entry
-		if !e.Current || e.NeedsReview || e.State.State != "active" || profileExpired(e.Profile) {
+		if !e.Current || e.NeedsReview || !diagnosis && !recallIsMatched(e.RecallState) || e.State.State != "active" || profileExpired(e.Profile) {
 			continue
 		}
 	cues:

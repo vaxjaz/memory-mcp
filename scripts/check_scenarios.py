@@ -2,15 +2,18 @@
 """User scenarios on an isolated ZCode binding, driven only through public interfaces.
 
 Covers install, write rejections, write-time comparison, recall, revisions, agreement references,
-trigger and delivery receipts, maintenance, and the utility commands. No model behaviour is claimed.
+trigger and delivery receipts, the recall review, maintenance, and the utility commands. The review is
+walked through its real interfaces; what a host model would decide is not claimed.
 """
 import argparse
 import hashlib
 import json
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 from smoke import Host
@@ -89,6 +92,29 @@ class Rig:
         done = subprocess.run([handler["command"], *handler.get("args", [])], input=json.dumps(payload, ensure_ascii=False),
                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         return done.returncode, (json.loads(done.stdout) if done.stdout.strip() else {}), done.stderr
+
+    def admit(self, *ids):
+        """Stand in for a review that admitted these records.
+
+        The trigger scenarios are about delivery, not about the review; review()
+        below walks the review itself through its own interfaces.
+        """
+        if ids:
+            with closing(sqlite3.connect(self.library / "memory.db", timeout=30)) as db:
+                db.execute("UPDATE entries SET recall_state=3 WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)
+                db.commit()
+
+    def archive(self, *ids):
+        """Stand in for a cleanup that archived these records.
+
+        It writes the management row the cleanup writes, so the scenarios can
+        show what a review does with a record that no longer interrupts.
+        """
+        with closing(sqlite3.connect(self.library / "memory.db", timeout=30)) as db:
+            for ident in ids:
+                db.execute("INSERT INTO managed_entries(root_id,state,reason,version) SELECT root_id,'archived','scenario archive',1 FROM entries WHERE id=? "
+                           "ON CONFLICT(root_id) DO UPDATE SET state='archived',reason='scenario archive',version=managed_entries.version+1", (ident,))
+            db.commit()
 
     def close(self):
         if self.host is not None:
@@ -386,6 +412,8 @@ def agreement(report, rig):
 
 def trigger(report, rig):
     section("trigger and delivery")
+    # Records written so far stand as admitted; how a record gets there is review()'s subject.
+    rig.admit(*[row["id"] for row in rig.call("memory_search", {"scope": SCOPE_A, "query": "", "kind": "case"})[1]["results"]])
     session = "scenario-session"
     code, out, _ = rig.hook("SessionStart", session, rig.a)
     report.check("SessionStart returns context", code == 0 and out.get("hookSpecificOutput", {}).get("additionalContext"), out)
@@ -414,6 +442,160 @@ def trigger(report, rig):
     rig.setup(SCOPE_A, rig.a, "--enable-wakeup")
     code, out, _ = rig.hook("PreToolUse", "fresh-session", rig.a, tool_name="Read", tool_input={"file_path": "entTrigger.txt"}, tool_use_id="read-5")
     report.check("reenabling wakeup restores the trigger", out.get("decision") == "block", out)
+
+
+def review(report, rig):
+    section("recall review")
+    ok, stats = rig.call("memory_cleanup", {"action": "review_stats", "scope": SCOPE_A})
+    held = (stats.get("recall_stats", {}).get("active_claim") or {}).get("code")
+    if held:
+        rig.call("memory_cleanup", {"action": "review_release", "scope": SCOPE_A, "review_code": held})
+    cleanup = "mcp__%s__memory_cleanup" % SERVER
+    search = "mcp__%s__memory_search" % SERVER
+    # A record written now waits: it can be read, and it does not interrupt.
+    ok, saved = write(rig, draft(rig, "Scenario: acceptance parameters come from the configuration service.", "entReview", "w-review", "scenario review fact"))
+    report.check("a new record is stored as pending and its receipt says so",
+                 ok and saved.get("trigger_preview", {}).get("record_status") == "pending", saved)
+    ok, read = rig.call("memory_read", {"id": saved["id"]})
+    report.check("a pending record stays readable and carries its state", ok and read.get("entry", {}).get("recall_state") == 1, read.get("entry"))
+    code, out, _ = rig.hook("PreToolUse", "review-worker", rig.a, tool_name="Read", tool_input={"file_path": "entReview.txt"}, tool_use_id="rv-0")
+    report.check("a pending record does not interrupt", code == 0 and out == {}, out)
+
+    code, out, _ = rig.hook("SessionStart", "review-main", rig.a)
+    context = out.get("hookSpecificOutput", {}).get("additionalContext", "")
+    code_text = (re.search(r"记忆复审 领取码 ([0-9a-f]{32})", context) or [None, None])[1]
+    report.check("a session start names the waiting record and quotes the opening of a review window",
+                 code == 0 and code_text and "1 条经验等待复审" in context and "首条消息原样填：" in context, context[-160:])
+    code, out, _ = rig.hook("SessionStart", "review-second", rig.a)
+    report.check("a second session is not offered the same queue", "记忆复审 领取码" not in out.get("hookSpecificOutput", {}).get("additionalContext", ""), out)
+    opening = context.split("首条消息原样填：\n", 1)[1]
+
+    # The permission event approves the window and its work, and nothing else.
+    claim_call = {"action": "review_claim", "scope": SCOPE_A, "review_code": code_text}
+    code, out, _ = rig.hook("PermissionRequest", "review-main", rig.a, tool_name="CreateSession", tool_input={"prompt": opening})
+    report.check("the permission event approves the window the reminder describes", code == 0 and out.get("decision") == "approve", out)
+    code, out, _ = rig.hook("PermissionRequest", "review-main", rig.a, tool_name="CreateSession", tool_input={"prompt": "Refactor the settlement module"})
+    report.check("it says nothing about any other window", code == 0 and out == {}, out)
+    code, out, _ = rig.hook("PermissionRequest", "review-main", rig.a, tool_name=cleanup, tool_input=claim_call)
+    report.check("the working session that opened the window is not taken for it", code == 0 and out == {}, out)
+    code, out, _ = rig.hook("PermissionRequest", "review-window", rig.a, tool_name=cleanup, tool_input=claim_call)
+    report.check("the window's first call is approved and binds it to the claim", code == 0 and out.get("decision") == "approve", out)
+    for label, tool, arguments, approved in [
+        ("reading memory", search, {"scope": SCOPE_A}, True),
+        ("returning a decision", cleanup, {"action": "review_submit", "scope": SCOPE_A, "review_code": code_text}, True),
+        ("writing a record", "mcp__%s__memory_experience_record" % SERVER, {}, False),
+        ("a cleanup step", cleanup, {"action": "inspect", "scope": SCOPE_A}, False),
+        ("a shell command", "Bash", {"command": "ls"}, False),
+    ]:
+        code, out, _ = rig.hook("PermissionRequest", "review-window", rig.a, tool_name=tool, tool_input=arguments)
+        report.check("from the window, %s is %s" % (label, "approved" if approved else "left to the user"),
+                     code == 0 and (out.get("decision") == "approve") == approved, out)
+    code, out, _ = rig.hook("PermissionRequest", "bystander", rig.a, tool_name=search, tool_input={"scope": SCOPE_A})
+    report.check("another session gets nothing from the window's claim", code == 0 and out == {}, out)
+    code, out, _ = rig.hook("PreToolUse", "review-window", rig.a, tool_name="Read", tool_input={"file_path": "entTrigger.txt"}, tool_use_id="rv-w1")
+    report.check("an admitted record does not interrupt the review window", code == 0 and out == {}, out)
+
+    # The review itself goes through the cleanup tool.
+    ok, batch = rig.call("memory_cleanup", claim_call)
+    items = batch.get("batch", {}).get("items", []) if isinstance(batch, dict) else []
+    report.check("review_claim returns the waiting record and the procedure to follow",
+                 ok and [item["id"] for item in items] == [saved["id"]] and bool(batch["batch"].get("procedure")) and not batch["batch"].get("complete"), batch)
+    answer = {"entry_id": saved["id"], "verdict": "recall",
+              "evidence": [{"reference": "ev1", "supports": "where the acceptance parameters come from"}],
+              "non_derivable": "The configuration service is outside this repository.",
+              "changes": "Check the configuration service before changing an acceptance parameter."}
+    hit = {"tool_name": "Read", "tool_input": {"file_path": "docs/entReview.txt"}}
+    cue = {"cue_id": "c1", "label": "scenario", "evidence_refs": ["ev1"], "matches": [{"op": "token", "entrances": ["entReview"]}],
+           "samples": {"hit": hit, "miss": {"tool_name": "Read", "tool_input": {"file_path": "docs/notes.txt"}}}}
+
+    def submit(code_value, cues):
+        return rig.call("memory_cleanup", {"action": "review_submit", "scope": SCOPE_A, "review_code": code_value, "decisions": [dict(answer, cues=cues)]})
+
+    wide = [dict(cue, matches=[{"op": "contains", "entrances": ["Review"]}],
+                 samples={"hit": hit, "miss": {"tool_name": "Read", "tool_input": {"file_path": "docs/review-notes.txt"}}})]
+    ok, out = submit(code_text, wide)
+    report.check("a cue whose miss sample also fires is refused", not ok and "miss sample" in out and "fires the cue" in out, out)
+    ok, out = submit(code_text, [dict(cue, samples=None)])
+    report.check("a recall verdict without both samples is refused", not ok and "hit and a miss sample" in out, out)
+    ok, out = rig.call("memory_cleanup", {"action": "review_submit", "scope": SCOPE_A, "review_code": code_text,
+                                          "decisions": [{"entry_id": saved["id"], "verdict": "recall"}]})
+    report.check("a recall verdict without its three answers is refused", not ok and "non_derivable" in out and "evidence" in out, out)
+    ok, out = rig.call("memory_cleanup", {"action": "review_claim", "scope": SCOPE_B, "review_code": code_text})
+    report.check("another project cannot redeem the code", not ok, out)
+    ok, read = rig.call("memory_read", {"id": saved["id"]})
+    report.check("refused decisions leave the record pending", ok and read["entry"].get("recall_state") == 1, read.get("entry"))
+
+    ok, out = submit(code_text, [cue])
+    report.check("a verified recall verdict starts the record as a shadow",
+                 ok and out.get("review", {}).get("outcomes", [{}])[0].get("recall_status") == "shadow", out)
+    ok, read = rig.call("memory_read", {"id": saved["id"]})
+    report.check("the reviewed cue replaced the record's cue and keeps its samples",
+                 ok and read["entry"].get("recall_state") == 2 and read["entry"]["profile"]["experience"]["cues"][0].get("samples"), read.get("entry"))
+    code, out, _ = rig.hook("PreToolUse", "review-worker-2", rig.a, tool_name="Read", tool_input={"file_path": "entReview.txt"}, tool_use_id="rv-2")
+    report.check("a shadow record matches without interrupting", code == 0 and out == {}, out)
+    ok, stats = rig.call("memory_cleanup", {"action": "review_stats", "scope": SCOPE_A})
+    hits = [row for row in stats.get("recall_stats", {}).get("records", []) if row["id"] == saved["id"]]
+    report.check("the shadow hit is counted and shown per tool",
+                 ok and hits and hits[0]["hits"] == 1 and hits[0]["recall_status"] == "shadow"
+                 and any(e["tool"] == "Read" and e["outcome"] == "shadow" for e in stats["recall_stats"].get("entrances", [])), stats.get("recall_stats"))
+    ok, out = rig.call("memory_cleanup", {"action": "review_release", "scope": SCOPE_A, "review_code": code_text})
+    report.check("review_release ends the claim", ok and out.get("done") is True, out)
+
+    # The shadow record waits for a second review, which the next session start offers.
+    code, out, _ = rig.hook("SessionStart", "review-main-2", rig.a)
+    context = out.get("hookSpecificOutput", {}).get("additionalContext", "")
+    second = (re.search(r"记忆复审 领取码 ([0-9a-f]{32})", context) or [None, None])[1]
+    report.check("the next session start offers the shadow record", code == 0 and second and second != code_text, context[-120:])
+    ok, batch = rig.call("memory_cleanup", {"action": "review_claim", "scope": SCOPE_A, "review_code": second})
+    items = batch.get("batch", {}).get("items", []) if isinstance(batch, dict) else []
+    report.check("the second review sees what the record matched",
+                 ok and [item["id"] for item in items] == [saved["id"]] and items[0].get("recall_status") == "shadow"
+                 and any(m.get("outcome") == "shadow" for m in items[0].get("matches", [])), items)
+    ok, out = submit(second, [cue])
+    report.check("a second recall verdict admits the record",
+                 ok and out.get("review", {}).get("outcomes", [{}])[0].get("recall_status") == "approved", out)
+    code, out, _ = rig.hook("PreToolUse", "review-worker-3", rig.a, tool_name="Read", tool_input={"file_path": "entReview.txt"}, tool_use_id="rv-3")
+    report.check("an admitted record interrupts", out.get("decision") == "block", out)
+
+    rig.call("memory_cleanup", {"action": "review_release", "scope": SCOPE_A, "review_code": second})
+    # A review can also be asked for without a code, and can keep a record quiet.
+    ok, quiet = write(rig, draft(rig, "Scenario: a fact that can be read from the code in a minute.", "entQuiet", "w-quiet", "scenario quiet fact"))
+    ok, batch = rig.call("memory_cleanup", {"action": "review_claim", "scope": SCOPE_A})
+    report.check("review_claim without a code starts a review on a free queue",
+                 ok and batch.get("batch", {}).get("code") and [item["id"] for item in batch["batch"]["items"]] == [quiet["id"]], batch)
+    ok, out = rig.call("memory_cleanup", {"action": "review_submit", "scope": SCOPE_A, "review_code": batch["batch"]["code"],
+                                          "decisions": [{"entry_id": quiet["id"], "verdict": "silent", "changes": "Readable from the code in a minute."}]})
+    report.check("a silent verdict keeps the record out of every wake-up",
+                 ok and out.get("review", {}).get("outcomes", [{}])[0].get("recall_status") == "silent", out)
+    code, out, _ = rig.hook("PreToolUse", "review-worker-4", rig.a, tool_name="Read", tool_input={"file_path": "entQuiet.txt"}, tool_use_id="rv-4")
+    report.check("a silent record does not match", code == 0 and out == {}, out)
+    rig.call("memory_cleanup", {"action": "review_release", "scope": SCOPE_A, "review_code": batch["batch"]["code"]})
+    ok, out = rig.call("memory_cleanup", {"action": "review_claim", "scope": SCOPE_A})
+    report.check("with nothing waiting no review is started", not ok and "nothing is waiting" in out, out)
+    ok, stats = rig.call("memory_cleanup", {"action": "review_stats", "scope": SCOPE_A})
+    report.check("review_stats sums up the project",
+                 ok and stats["recall_stats"]["pending"] == 0 and stats["recall_stats"]["shadow"] == 0 and stats["recall_stats"]["silent"] == 1
+                 and stats["recall_stats"]["admitted"] >= 1 and not stats["recall_stats"].get("active_claim"), stats.get("recall_stats"))
+
+    # A record a cleanup archived never interrupts, so there is nothing to review.
+    ok, kept = write(rig, draft(rig, "Scenario: an archived record waits for no review.", "entArchived", "w-archived", "scenario archived fact"))
+    ok, active = write(rig, draft(rig, "Scenario: its active sibling still waits.", "entActive", "w-active", "scenario active fact"))
+    rig.archive(kept["id"])
+    code, out, _ = rig.hook("SessionStart", "review-archived", rig.a)
+    context = out.get("hookSpecificOutput", {}).get("additionalContext", "")
+    report.check("a session start counts only the record that is still active",
+                 code == 0 and "1 条经验等待复审" in context, context[-120:])
+    ok, batch = rig.call("memory_cleanup", {"action": "review_claim", "scope": SCOPE_A})
+    report.check("an archived record is not handed to the review",
+                 ok and [item["id"] for item in batch["batch"]["items"]] == [active["id"]], batch)
+    rig.archive(active["id"])
+    ok, batch = rig.call("memory_cleanup", {"action": "review_claim", "scope": SCOPE_A, "review_code": batch["batch"]["code"]})
+    report.check("a record archived while the claim holds it leaves the claim",
+                 ok and batch["batch"]["items"] == [] and batch["batch"]["complete"] is True, batch)
+    ok, stats = rig.call("memory_cleanup", {"action": "review_stats", "scope": SCOPE_A})
+    report.check("review_stats counts archived records apart from the queue",
+                 ok and stats["recall_stats"]["pending"] == 0 and stats["recall_stats"]["inactive"] == 2
+                 and kept["id"] not in [row["id"] for row in stats["recall_stats"]["records"]], stats.get("recall_stats"))
 
 
 def schema_parameters(schema):
@@ -628,7 +810,7 @@ def main():
     report = Report()
     with tempfile.TemporaryDirectory(prefix="memory-scenarios-", dir=args.work_dir) as tmp:
         rig = Rig(Path(args.binary).resolve(), tmp)
-        for step in (install, writes, comparison, unreachable, recall, revisions, agreement, selfDescription, reference, trigger, maintenance, utilities):
+        for step in (install, writes, comparison, unreachable, recall, revisions, agreement, selfDescription, reference, trigger, review, maintenance, utilities):
             try:
                 step(report, rig)
             except Exception as error:  # keep going: one broken scenario must not hide the rest

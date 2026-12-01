@@ -119,13 +119,16 @@ func Run(ctx context.Context, args []string) error {
 		if *scope != "" && status.Scope != *scope || session != "" && status.Session != session {
 			return errors.New("challenge does not match the requested scope or session")
 		}
+		if doctorOut != "" {
+			return saveDoctorReport(doctorOut, status)
+		}
 		encoder := json.NewEncoder(os.Stdout)
 		encoder.SetIndent("", "  ")
 		return encoder.Encode(status)
 	}
 	if probeFile != "" {
 		return runProbeCheck(ctx, probeCheckOptions{File: probeFile, Adapter: adapter, Config: *config, Dir: *dir,
-			Project: *project, Scope: *scope, Server: *serverName, Session: session, Expect: expectedRecord, Cue: expectedCue})
+			Project: *project, Scope: *scope, Server: *serverName, Session: session, Expect: expectedRecord, Cue: expectedCue, Out: doctorOut})
 	}
 	openStore := memory.Open
 	if cmd == "hook" {
@@ -227,16 +230,35 @@ func Run(ctx context.Context, args []string) error {
 			}
 			r["wakeup_enabled"] = trial
 			items, indexErr := store.Experiences(ctx, *scope)
-			caseCount, referenceCount := 0, 0
+			// Only admitted experiences may interrupt; the others wait or stay quiet.
+			inactive, er := store.InactiveRoots(ctx, *scope)
+			if er != nil {
+				return er
+			}
+			caseCount, referenceCount, inactiveCount, waiting := 0, 0, 0, map[string]int{}
 			for _, item := range items {
+				// A cleanup archived or superseded this record: it is neither eligible nor waiting.
+				if inactive[item.RootID] {
+					inactiveCount++
+					continue
+				}
 				if item.Profile.Experience != nil {
-					caseCount++
+					switch item.RecallState {
+					case memory.RecallPending, memory.RecallShadow, memory.RecallSilent:
+						waiting[memory.RecallStateName(item.RecallState)]++
+					default:
+						caseCount++
+					}
 				}
 				if item.Profile.Agreement != nil {
 					referenceCount++
 				}
 			}
-			index := map[string]any{"available": indexErr == nil, "eligible_cases": caseCount, "eligible_references": referenceCount, "eligible_total": len(items), "cold_start": indexErr == nil && len(items) == 0}
+			quiet := waiting["pending"] + waiting["shadow"] + waiting["silent"]
+			index := map[string]any{"available": indexErr == nil, "eligible_cases": caseCount, "eligible_references": referenceCount,
+				"pending_cases": waiting["pending"], "shadow_cases": waiting["shadow"], "silent_cases": waiting["silent"],
+				"inactive_cases":   inactiveCount,
+				"experience_total": len(items), "eligible_total": len(items) - quiet, "cold_start": indexErr == nil && len(items) == 0}
 			if indexErr != nil {
 				index["error"] = indexErr.Error()
 			}
@@ -271,22 +293,7 @@ func Run(ctx context.Context, args []string) error {
 			r["legacy_probe_config_next"] = "The pre-schema8 probe format is not converted automatically. Re-register this project's custom tools with the current fields format, verify with doctor --probe, then remove the leftover file."
 		}
 		if doctorOut != "" {
-			f, er := os.OpenFile(doctorOut, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-			if er != nil {
-				return er
-			}
-			encoder := json.NewEncoder(f)
-			encoder.SetIndent("", "  ")
-			if er = encoder.Encode(r); er == nil {
-				er = f.Close()
-			} else {
-				_ = f.Close()
-			}
-			if er != nil {
-				return er
-			}
-			fmt.Fprintln(os.Stdout, "Saved doctor report to", doctorOut)
-			return nil
+			return saveDoctorReport(doctorOut, r)
 		}
 		return json.NewEncoder(os.Stdout).Encode(r)
 	}
@@ -345,4 +352,27 @@ func canonicalForDoctor(p string) (string, error) {
 		a = strings.ToLower(a)
 	}
 	return filepath.Clean(a), nil
+}
+
+// saveDoctorReport is what --out does for every report of this command, the
+// full one and the challenge and probe reports alike: the report goes to a
+// new file and stdout keeps only its path, so a host that truncates tool
+// output cannot cut it. An existing file is never replaced.
+func saveDoctorReport(path string, report any) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(f)
+	encoder.SetIndent("", "  ")
+	if err = encoder.Encode(report); err == nil {
+		err = f.Close()
+	} else {
+		_ = f.Close()
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(os.Stdout, "Saved doctor report to", path)
+	return nil
 }

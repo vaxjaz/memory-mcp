@@ -190,7 +190,7 @@ func (s *Store) ChallengeExperience(ctx context.Context, host, scope, session, n
 	var facts []DeliveryFact
 	for _, m := range matches {
 		var valid int
-		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM entries WHERE id=? AND root_id=? AND scope=? AND current=1 AND needs_review=0 AND NOT EXISTS(SELECT 1 FROM managed_entries s WHERE s.root_id=entries.root_id AND s.state<>'active')", m.ID, m.RootID, scope).Scan(&valid); err != nil {
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM entries WHERE id=? AND root_id=? AND scope=? AND current=1 AND needs_review=0 AND recall_state IN (0,3) AND NOT EXISTS(SELECT 1 FROM managed_entries s WHERE s.root_id=entries.root_id AND s.state<>'active')", m.ID, m.RootID, scope).Scan(&valid); err != nil {
 			return out, err
 		}
 		if valid == 0 {
@@ -258,13 +258,20 @@ SELECT c.id FROM experience_challenges c WHERE c.consumer=? AND NOT EXISTS (
 			out.ID, out.Matches, out.Outcome = id, selected, status.Stage
 			return out, tx.Commit()
 		}
-
+		if beyond, er := hardBlockBudget(ctx, tx, host, scope, session, selected, &out); er != nil {
+			return out, er
+		} else if beyond {
+			return out, tx.Commit()
+		}
 		id = experienceNonce()
 		if id == "" {
 			return out, errors.New("cannot create challenge")
 		}
 		data, _ := json.Marshal(selected)
 		if _, err = tx.ExecContext(ctx, "INSERT INTO experience_challenges(id,consumer,host,scope,session,generation,project,candidate_key,ids_json,created_at)VALUES(?,?,?,?,?,?,?,?,?,?)", id, consumer, host, scope, session, generation, project, candidateKey, string(data), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return out, err
+		}
+		if err = countHardBlock(ctx, tx, host, scope, session); err != nil {
 			return out, err
 		}
 		out.ID = id
@@ -318,6 +325,46 @@ SELECT c.id FROM experience_challenges c WHERE c.consumer=? AND NOT EXISTS (
 		out.EmissionID = emission
 	}
 	return out, tx.Commit()
+}
+
+// hardBlockBudget applies a session's cap to a new challenge, which is the
+// only thing that stops a call: an open challenge is never raised twice. A
+// compaction starts a new delivery context, so one record could stop a long
+// session again after each compaction. Hard blocks are therefore counted per
+// session, not per context generation. Beyond the cap the call is not
+// stopped: each record is named in a hint once per session, then nothing.
+// It reports whether the cap took over.
+func hardBlockBudget(ctx context.Context, tx *sql.Tx, host, scope, session string, selected []ExperienceMatch, out *ExperienceChallenge) (bool, error) {
+	var blocks int
+	err := tx.QueryRowContext(ctx, "SELECT blocks FROM recall_budget WHERE host=? AND scope=? AND session=?", host, scope, session).Scan(&blocks)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if blocks < HardBlockSessionCap {
+		return false, nil
+	}
+	fresh := []ExperienceMatch{}
+	for _, m := range selected {
+		result, er := tx.ExecContext(ctx, "INSERT OR IGNORE INTO recall_hints(host,scope,session,entry_id,cue_id)VALUES(?,?,?,?,?)", host, scope, session, m.ID, m.CueID)
+		if er != nil {
+			return false, er
+		}
+		if n, _ := result.RowsAffected(); n > 0 {
+			fresh = append(fresh, m)
+		}
+	}
+	out.ID = ""
+	if len(fresh) == 0 {
+		out.Matches, out.Outcome = nil, "silent"
+	} else {
+		out.Matches, out.Outcome = fresh, ChallengeBudgetExhausted
+	}
+	return true, nil
+}
+
+func countHardBlock(ctx context.Context, tx *sql.Tx, host, scope, session string) error {
+	_, err := tx.ExecContext(ctx, "INSERT INTO recall_budget(host,scope,session,blocks)VALUES(?,?,?,1) ON CONFLICT(host,scope,session)DO UPDATE SET blocks=blocks+1", host, scope, session)
+	return err
 }
 
 // stdout and SQLite cannot commit atomically. Failure rolls reservations back;

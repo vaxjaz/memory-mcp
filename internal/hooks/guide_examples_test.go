@@ -178,6 +178,7 @@ func TestGuideExamplesLoadStoreAndFire(t *testing.T) {
 		if err != nil || receipt.ID == "" {
 			t.Fatalf("cue example %q is not a valid write: %v %v", cue.ID, receipt, err)
 		}
+		admitForDelivery(t, store, receipt.ID)
 	}
 
 	runtime := Runtime{Host: "zcode", Store: store}

@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -20,6 +21,22 @@ type ExperienceCue struct {
 	Text         string     `json:"text,omitempty" jsonschema:"Experiences: leave it empty, delivered facts come from the body; submitted text is rejected. Agreements: required, the confirmed sentence this cue quotes, at most 160 Unicode characters."`
 	EvidenceRefs []string   `json:"evidence_refs" jsonschema:"1-3 exact evidence[].reference values from this submitted body. When removing evidence, update all cues that cite it."`
 	Matches      []CueMatch `json:"matches" jsonschema:"Matching groups with a total of 1-12 directly evidenced entrance strings."`
+	// Samples are the tool calls that show how wide the cue is. They are
+	// stored beside the cue and are not part of the record's content identity.
+	Samples *CueSamples `json:"samples,omitempty" jsonschema:"Optional at write time; a recall review requires both. The service checks that hit fires this cue and miss does not."`
+}
+
+// CueSamples are one call that should wake the cue and one similar call that
+// should not. The miss uses the same tool as the hit, so a cue that fires on
+// the tool name alone cannot pass.
+type CueSamples struct {
+	Hit  *CueSample `json:"hit" jsonschema:"Required by a recall review: a real tool call in which this experience matters."`
+	Miss *CueSample `json:"miss" jsonschema:"Required by a recall review: a similar call of the same tool in which it does not."`
+}
+
+type CueSample struct {
+	ToolName  string         `json:"tool_name" jsonschema:"Exact tool name as the client sends it; an MCP tool is mcp__server__name."`
+	ToolInput map[string]any `json:"tool_input" jsonschema:"The call's input object."`
 }
 
 type CueMatch = matching.Expression
@@ -36,9 +53,11 @@ func entranceComparison(rule matching.Rule) EntranceComparison {
 
 var cueIDPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,47}$`)
 
-func (v *recordValidation) cues(root string, cues []ExperienceCue, evidence []ExperienceEvidence, requireText bool) {
+// cues validates the cue list. minCues is 0 for experiences, whose cues may be
+// designed later in a recall review, and 1 for agreements.
+func (v *recordValidation) cues(root string, cues []ExperienceCue, evidence []ExperienceEvidence, requireText bool, minCues int) {
 	field := root + ".cues"
-	v.count(field, len(cues), 1, 12, "evidenced cues")
+	v.count(field, len(cues), minCues, 12, "evidenced cues")
 	refs := map[string]bool{}
 	for _, e := range evidence {
 		refs[e.Reference] = true
@@ -90,15 +109,39 @@ func (v *recordValidation) cues(root string, cues []ExperienceCue, evidence []Ex
 			})
 		}
 		v.count(row+".matches", total, 1, 12, "total evidenced entrances")
+		if c.Samples != nil {
+			v.cueSamples(row, c.Samples)
+		}
 	}
 }
 
-// Content identity intentionally excludes entrance aliases, code hashes and
-// line/commit relocation. Cue facts/references remain material content.
+// cueSamples checks the shape only. Whether the samples behave as claimed is
+// verified against the project's tool rules when a recall review is submitted.
+func (v *recordValidation) cueSamples(row string, samples *CueSamples) {
+	for _, side := range []struct {
+		name  string
+		value *CueSample
+	}{{"hit", samples.Hit}, {"miss", samples.Miss}} {
+		at := row + ".samples." + side.name
+		if side.value == nil {
+			v.add(at, "required when samples are given")
+			continue
+		}
+		v.shortText(at+".tool_name", side.value.ToolName, 200)
+		if len(side.value.ToolInput) == 0 {
+			v.add(at+".tool_input", "needs the call's input object")
+		}
+	}
+}
+
+// cueContent is the content identity of a cue list: ids, labels, texts and
+// evidence references. Entrances and samples are aliases and proof of width,
+// not material content, so changing either keeps the same version.
 func cueContent(cues []ExperienceCue) []ExperienceCue {
 	out := append([]ExperienceCue(nil), cues...)
 	for i := range out {
 		out[i].Matches = nil
+		out[i].Samples = nil
 		out[i].EvidenceRefs = append([]string(nil), out[i].EvidenceRefs...)
 		sort.Strings(out[i].EvidenceRefs)
 	}
@@ -151,14 +194,40 @@ func visibleExperience(x *Experience) *ExperienceBody {
 	return out
 }
 
+// cueRulesKey identifies the match expressions of a cue list, by cue id.
+// Labels, texts and samples are not part of it.
+func cueRulesKey(cues []ExperienceCue) string {
+	type rule struct {
+		ID      string     `json:"id"`
+		Matches []CueMatch `json:"matches"`
+	}
+	rules := make([]rule, 0, len(cues))
+	for _, c := range cues {
+		rules = append(rules, rule{c.ID, c.Matches})
+	}
+	sort.Slice(rules, func(i, j int) bool { return rules[i].ID < rules[j].ID })
+	b, _ := json.Marshal(rules)
+	return string(b)
+}
+
 // Alias updates retain the original historical evidence identity. Relocating a
 // code reference must not leave a cue pointing outside its preserved evidence.
 func recognitionUpdate(old, submitted *Experience) *Experience {
 	x := *old
 	x.ObjectIDPrefixes = submitted.ObjectIDPrefixes
 	x.Cues = append([]ExperienceCue(nil), submitted.Cues...)
+	previous := map[string]ExperienceCue{}
+	for _, cue := range old.Cues {
+		previous[cue.ID] = cue
+	}
 	for i := range x.Cues {
 		x.Cues[i].EvidenceRefs = append([]string(nil), x.Cues[i].EvidenceRefs...)
+		if x.Cues[i].Samples == nil {
+			// Unchanged rules keep the samples that were verified with them.
+			if before, ok := previous[x.Cues[i].ID]; ok && cueRulesKey([]ExperienceCue{before}) == cueRulesKey([]ExperienceCue{x.Cues[i]}) {
+				x.Cues[i].Samples = before.Samples
+			}
+		}
 		for j, ref := range x.Cues[i].EvidenceRefs {
 			for _, e := range submitted.Evidence {
 				if e.Kind != "code" || e.Reference != ref {

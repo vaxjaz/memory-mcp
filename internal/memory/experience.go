@@ -24,7 +24,7 @@ import (
 // fill impact/applicability/boundary stay valid; nothing is dropped.
 // Evidence stores locators and concise observations, not chat transcripts/code.
 type Experience struct {
-	Cues             []ExperienceCue      `json:"cues" jsonschema:"Evidenced stable associations; provide with the synchronous write. New facts require a revision. Entrances are aliases, not separate risks."`
+	Cues             []ExperienceCue      `json:"cues,omitempty" jsonschema:"Optional when writing: recall rules with their entrances. A record without them is stored, stays readable and does not interrupt until a recall review designs the rules with hit and miss samples. New facts require a revision. Entrances are aliases, not separate risks."`
 	ObjectIDPrefixes []string             `json:"object_id_prefixes,omitempty" jsonschema:"Prefixes of object identifiers for same-input business result association only; no effect on direct matching or search."`
 	Pitfall          string               `json:"pitfall,omitempty" jsonschema:"Counterexample form (mutually exclusive with fact). 1-240 Unicode characters. The fallible inference that this incident challenged."`
 	Counterexample   string               `json:"counterexample,omitempty" jsonschema:"Counterexample form (mutually exclusive with fact). 1-240 Unicode characters. The observation that overturned that inference, with the object/environment qualifiers it actually observed."`
@@ -130,6 +130,8 @@ type ExperienceItem struct {
 	SourceKind     string             `json:"source_kind,omitempty"`
 	Excerpt        string             `json:"excerpt,omitempty"`
 	NeedsReview    bool               `json:"needs_review,omitempty"`
+	RecallState    int                `json:"recall_state"`
+	RecallStatus   string             `json:"recall_status"`
 	MatchedQueries []int              `json:"matched_queries,omitempty"`
 	MatchedTerms   []string           `json:"matched_terms,omitempty"`
 	Locations      []EvidenceLocation `json:"locations,omitempty"`
@@ -174,7 +176,7 @@ func (validation *recordValidation) experience(x *Experience) {
 	validation.optionalText("experience.applicability", x.Applicability, 240)
 	validation.optionalText("experience.boundary", x.Boundary, 240)
 	validation.evidence("experience", x.Evidence)
-	validation.cues("experience", x.Cues, x.Evidence, false)
+	validation.cues("experience", x.Cues, x.Evidence, false, 0)
 	body, _ := json.Marshal(visibleExperience(x))
 	if len(body) > 3000 {
 		validation.add("experience", fmt.Sprintf("body budget is 3000 UTF-8 bytes, got %d; condense prose and preserve conditions", len(body)))
@@ -395,6 +397,9 @@ func (s *Store) RecordExperience(ctx context.Context, in ExperienceWrite) (Exper
 	in.Cursor = ""
 	raw, _ := json.Marshal(in)
 	requestFingerprint := "experience-v1:" + digestText(string(raw))
+	// The admission reason is not part of a retry's identity, but it is stored
+	// with the record so a recall review can read why the write claimed to matter.
+	in.Admission = admission
 	if in.RequestID != "" {
 		var fp, id string
 		err := s.db.QueryRowContext(ctx, "SELECT fingerprint,entry_id FROM write_requests WHERE scope=? AND request_id=?", in.Scope, in.RequestID).Scan(&fp, &id)
@@ -588,12 +593,20 @@ func (s *Store) commitExperience(ctx context.Context, in ExperienceWrite, reques
 	if strings.TrimSpace(futureUse) == "" {
 		futureUse = coreFact(x)
 	}
+	profile := &Profile{Class: "long_term", FutureUse: futureUse, CounterCheck: "Recorded counterexample or sourced business fact; ordinary recoverable facts are not admitted.", Applicability: x.Applicability, Boundary: x.Boundary, Experience: x}
+	if in.Admission != nil {
+		profile.Admission = &RecordedAdmission{FutureDecision: in.Admission.FutureDecision, EvidenceRef: in.Admission.EvidenceRef, AdmittedAt: time.Now().UTC().Format(time.RFC3339)}
+	}
 	d := Draft{Kind: "case", Scope: in.Scope, Title: in.Title, Body: body, Origin: "model_inference", RequestID: in.RequestID,
-		SourceRef: x.Evidence[0].Reference, Profile: &Profile{Class: "long_term", FutureUse: futureUse, CounterCheck: "Recorded counterexample or sourced business fact; ordinary recoverable facts are not admitted.", Applicability: x.Applicability, Boundary: x.Boundary, Experience: x}}
+		SourceRef: x.Evidence[0].Reference, Profile: profile}
 	d.experienceValidated = true
 	d.experienceKey = experienceKey(x)
 	d.requestFingerprint = requestFingerprint
 	d.preCommit = preCommit
+	// Every new version starts unverified: it may be read, not recalled, until
+	// a recall review admits it. A pure alias update returns earlier in Put and
+	// keeps the version and state it already has.
+	d.recallState = RecallPending
 	e, err := s.Put(ctx, d, in.PreviousID)
 	if err != nil {
 		return result, err
@@ -758,6 +771,29 @@ func PreviewTriggers(e Entry) TriggerPreview {
 	switch {
 	case !e.Current:
 		out.RecordStatus = "superseded"
+		return out
+	case e.RecallState == RecallSilent:
+		out.RecordStatus = "silent"
+		return out
+	}
+	// Pending and shadow records keep their entrances visible: the receipt and
+	// doctor show what the cues would match, the status says whether they may.
+	const maxPreviewEntrances = 4
+	for _, cue := range entryCues(e) {
+		for _, group := range cue.Matches {
+			group.VisitEntrances(func(leaf *matching.Expression, value string) {
+				out.EntranceCount++
+				if len(out.Entrances) < maxPreviewEntrances {
+					out.Entrances = append(out.Entrances, PreviewEntrance{CueID: cue.ID, Value: value, Field: leaf.Field, Conditional: group.When != nil || group.All != nil || group.Any != nil, EntranceComparison: entranceComparison(leaf.Rule)})
+				}
+			})
+		}
+	}
+	switch {
+	case e.RecallState == RecallPending:
+		out.RecordStatus = "pending"
+	case e.RecallState == RecallShadow:
+		out.RecordStatus = "shadow"
 	case e.NeedsReview:
 		out.RecordStatus = "needs_review"
 	case e.State.State != "active":
@@ -766,17 +802,6 @@ func PreviewTriggers(e Entry) TriggerPreview {
 		out.RecordStatus = "expired"
 	default:
 		out.RecordStatus = "no_entrances"
-		const maxPreviewEntrances = 4
-		for _, cue := range entryCues(e) {
-			for _, group := range cue.Matches {
-				group.VisitEntrances(func(leaf *matching.Expression, value string) {
-					out.EntranceCount++
-					if len(out.Entrances) < maxPreviewEntrances {
-						out.Entrances = append(out.Entrances, PreviewEntrance{CueID: cue.ID, Value: value, Field: leaf.Field, Conditional: group.When != nil || group.All != nil || group.Any != nil, EntranceComparison: entranceComparison(leaf.Rule)})
-					}
-				})
-			}
-		}
 		if out.EntranceCount > 0 {
 			out.RecordStatus = "eligible"
 		}

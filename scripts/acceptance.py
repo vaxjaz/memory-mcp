@@ -25,6 +25,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
 
+# The tested binary is stamped the way package.py stamps the shipped one.
+sys.path.insert(0, str(SCRIPTS))
+from package import source_identity  # noqa: E402
+
 
 def source_version():
     return (ROOT / "cmd" / "memory-mcp" / "VERSION").read_text(encoding="utf-8").strip().lstrip("v")
@@ -45,13 +49,15 @@ def run(command, cwd, env, timeout):
 def build(go, env, work):
     """Build the way package.py does, so the tested binary is the shipped one."""
     try:
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(ROOT), text=True, stderr=subprocess.DEVNULL).strip()
-    except (OSError, subprocess.CalledProcessError):
-        commit = "unknown"
+        commit, tree, dirty = source_identity(ROOT, None, True)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        commit, tree, dirty = "unknown", "", False
     exe = work / ("memory-mcp.exe" if os.name == "nt" else "memory-mcp")
     version = source_version()
     ok, seconds, output = run([go, "build", "-buildvcs=false", "-trimpath", "-ldflags",
-                               "-X main.version=%s -X main.buildCommit=%s" % (version, commit), "-o", str(exe), "./cmd/memory-mcp"], ROOT, env, 600)
+                               "-X main.version=%s -X main.buildCommit=%s -X main.buildTree=%s%s" % (
+                                   version, commit, tree, " -X main.buildDirty=true" if dirty else ""),
+                               "-o", str(exe), "./cmd/memory-mcp"], ROOT, env, 600)
     return (exe if ok else None), seconds, output
 
 

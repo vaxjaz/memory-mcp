@@ -26,6 +26,15 @@ type Profile struct {
 	Boundary      string      `json:"boundary" jsonschema:"When not to reuse, real counterexamples, or what remains unknown"`
 	SearchHints   []string    `json:"search_hints,omitempty" jsonschema:"Observed symptoms, real names and careful paraphrases; not keyword stuffing"`
 	ExpiresAt     string      `json:"expires_at,omitempty" jsonschema:"RFC3339 explicit expiry for temporary material; absent does not imply permanent validity"`
+	// Admission is the reason the write claimed to matter. It travels with the
+	// record for a recall review and stays out of the body and the recall index.
+	Admission *RecordedAdmission `json:"admission,omitempty"`
+}
+
+type RecordedAdmission struct {
+	FutureDecision string `json:"future_decision"`
+	EvidenceRef    string `json:"evidence_ref"`
+	AdmittedAt     string `json:"admitted_at"`
 }
 
 func validateProfile(p *Profile) error {
@@ -62,6 +71,14 @@ func validateProfile(p *Profile) error {
 	}
 	if len(p.SearchHints) > 12 {
 		return errors.New("at most 12 grounded search hints")
+	}
+	if a := p.Admission; a != nil {
+		if strings.TrimSpace(a.FutureDecision) == "" || utf8.RuneCountInString(a.FutureDecision) > 240 {
+			return errors.New("profile.admission.future_decision must hold 1-240 characters")
+		}
+		if err := textguard.Check("profile.admission.future_decision", a.FutureDecision, false); err != nil {
+			return err
+		}
 	}
 	for _, v := range p.SearchHints {
 		if strings.TrimSpace(v) == "" || utf8.RuneCountInString(v) > 120 {

@@ -65,9 +65,9 @@ func legacyFiveFieldWrite(project string) ExperienceWrite {
 
 func TestExperienceFactFormWriteAndRecall(t *testing.T) {
 	s, project, in := factFixture(t)
-	receipt, err := s.RecordExperience(ctx, in)
-	if err != nil || receipt.Reused {
-		t.Fatal(receipt, err)
+	receipt := recordAdmitted(t, s, in)
+	if receipt.Reused {
+		t.Fatal(receipt)
 	}
 	if receipt.TriggerPreview.EntranceCount != 4 {
 		t.Fatal("entrances not indexed", receipt.TriggerPreview)
@@ -279,9 +279,7 @@ func TestAgreementStillRequiresCueText(t *testing.T) {
 
 func TestCueReminderQuotesBodyFactWithQualifiers(t *testing.T) {
 	s, project, in := factFixture(t)
-	if _, err := s.RecordExperience(ctx, in); err != nil {
-		t.Fatal(err)
-	}
+	recordAdmitted(t, s, in)
 	if err := s.ExperienceStartTurn(ctx, "codex", in.Scope, "consumer", "t1", "e1"); err != nil {
 		t.Fatal(err)
 	}
@@ -320,10 +318,7 @@ func TestCueReminderFallsBackToMemoryReadLocator(t *testing.T) {
 				{ID: "cueb", Label: "配置乙", EvidenceRefs: []string{"fixture:budget"}, Matches: []CueMatch{{Rule: matching.Rule{Op: "token"}, Entrances: []string{"configBeta"}}}},
 				{ID: "cuec", Label: "配置丙", EvidenceRefs: []string{"fixture:budget"}, Matches: []CueMatch{{Rule: matching.Rule{Op: "token"}, Entrances: []string{"configGamma"}}}},
 			}}}
-	receipt, err := s.RecordExperience(ctx, in)
-	if err != nil {
-		t.Fatal(err)
-	}
+	receipt := recordAdmitted(t, s, in)
 	if err := s.ExperienceStartTurn(ctx, "codex", in.Scope, "consumer", "t1", "e1"); err != nil {
 		t.Fatal(err)
 	}
@@ -446,6 +441,9 @@ func TestMaterialRevisionStopsDeliveringSupersededText(t *testing.T) {
 	if err != nil || result.Reused || result.ID == stored.ID {
 		t.Fatal("material revision did not create a new version", result, err)
 	}
+	// A revision is pending review again; delivery of the new version is the
+	// subject here, so admit it.
+	admitForDelivery(t, s, result.ID)
 	if err := s.ExperienceStartTurn(ctx, "codex", in.Scope, "consumer", "t1", "e1"); err != nil {
 		t.Fatal(err)
 	}

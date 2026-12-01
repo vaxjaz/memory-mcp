@@ -21,7 +21,7 @@ func (s *Store) initOperationOrder() error {
 	for _, spec := range []struct {
 		table   string
 		columns []string
-	}{{"entries", []string{"write_order"}}, {"cleanup_plans", []string{"created_order", "decided_order"}}} {
+	}{{"entries", []string{"write_order", "recall_state", "recall_hits"}}, {"cleanup_plans", []string{"created_order", "decided_order"}}} {
 		rows, er := tx.Query("PRAGMA table_info(" + spec.table + ")")
 		if er != nil {
 			return er

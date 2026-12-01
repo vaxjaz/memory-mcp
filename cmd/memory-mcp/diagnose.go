@@ -24,7 +24,7 @@ func diagnoseFlags() (fs *flag.FlagSet, dir, entry, scope, ids, out *string) {
 	return fs, dir, entry, scope, ids, out
 }
 
-func diagnose(args []string, version, commit string) error {
+func diagnose(args []string, build map[string]any) error {
 	fs, dir, entry, scope, ids, out := diagnoseFlags()
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -50,7 +50,11 @@ func diagnose(args []string, version, commit string) error {
 	if err != nil {
 		return err
 	}
-	result := map[string]any{"version": version, "source_commit": commit, "diagnostics": report}
+	// The build is reported beside the diagnostics, so a report can be tied to one build.
+	result := map[string]any{"diagnostics": report}
+	for key, value := range build {
+		result[key] = value
+	}
 	if *out == "" {
 		return json.NewEncoder(os.Stdout).Encode(result)
 	}

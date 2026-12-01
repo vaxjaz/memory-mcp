@@ -9,7 +9,7 @@ import (
 )
 
 type CleanupInput struct {
-	Action string `json:"action" jsonschema:"inspect, preview, confirm, apply, undo, read_plan, defer, acknowledge, configure or recheck_sources. apply and undo need the approval of the exact preview the user saw."`
+	Action string `json:"action" jsonschema:"inspect, preview, confirm, apply, undo, read_plan, defer, acknowledge, configure, recheck_sources, review_claim, review_submit, review_stats or review_release. apply and undo need the approval of the exact preview the user saw; the review actions are the host's own recall review and need none."`
 	Scope  string `json:"scope" jsonschema:"project:<identifier>"`
 
 	// inspect
@@ -33,15 +33,22 @@ type CleanupInput struct {
 
 	// configure
 	Policy *memory.MaintenanceConfig `json:"policy,omitempty" jsonschema:"configure only: scope, interval, enabled, repeating, and source_id set to the approval_source_id of a confirm with purpose configure."`
+
+	// recall review
+	ReviewCode string                  `json:"review_code,omitempty" jsonschema:"review_claim, review_submit and review_release: the code a session start issued for this project. A claim runs out after fifteen minutes without a review call."`
+	Decisions  []memory.ReviewDecision `json:"decisions,omitempty" jsonschema:"review_submit only: 1-5 decisions, one per record of the claimed batch. Every decision is checked before anything is stored."`
 }
 
 type CleanupOutput struct {
-	ApprovalSourceID string                    `json:"approval_source_id,omitempty"`
-	Inventory        *memory.CleanupInventory  `json:"inventory,omitempty"`
-	Plan             *memory.CleanupPlan       `json:"plan,omitempty"`
-	Maintenance      *memory.MaintenanceStatus `json:"maintenance,omitempty"`
-	Done             bool                      `json:"done"`
-	Notice           string                    `json:"notice"`
+	ApprovalSourceID string                     `json:"approval_source_id,omitempty"`
+	Inventory        *memory.CleanupInventory   `json:"inventory,omitempty"`
+	Plan             *memory.CleanupPlan        `json:"plan,omitempty"`
+	Maintenance      *memory.MaintenanceStatus  `json:"maintenance,omitempty"`
+	Batch            *memory.ReviewBatch        `json:"batch,omitempty"`
+	Review           *memory.ReviewSubmitResult `json:"review,omitempty"`
+	RecallStats      *memory.RecallStats        `json:"recall_stats,omitempty"`
+	Done             bool                       `json:"done"`
+	Notice           string                     `json:"notice"`
 }
 
 const cleanupDescription = "Maintain the library reversibly. A change is applied only after the user approves the exact preview, and evidence is never permanently deleted. " +
@@ -51,10 +58,16 @@ const cleanupDescription = "Maintain the library reversibly. A change is applied
 	"4. apply: send plan_id, approval_source_id and the same approval_quote. To reverse it, confirm again with purpose \"undo\" and then call undo. read_plan shows a stored plan. " +
 	"Reminders: defer postpones the next one by defer_changes; acknowledge resets it. To change it, confirm with purpose \"configure\" and the user's instruction as approval_quote (no plan_id), then configure with a policy whose source_id is that approval_source_id. " +
 	"recheck_sources previews a recheck of one record's evidence. " +
-	"Installation permission is not approval, and no semantic correctness is certified."
+	"Installation permission is not approval, and no semantic correctness is certified. " +
+	"Recall review is the host's own work and needs no approval: a new experience interrupts nobody until a review admits it. " +
+	"review_claim takes review_code and returns the leased batch with its procedure; call it again for the next batch until complete. " +
+	"review_submit returns 1-5 decisions for the batch: recall needs evidence, non_derivable, changes and cues with a hit and a miss sample, which are replayed against the project's tool rules; silent keeps the record readable without interrupting; unverified defers it. " +
+	"Only records a cleanup has not archived or superseded are queued. " +
+	"review_stats shows how often each record matched, blocked or went silent; archived and superseded records are counted apart as inactive. " +
+	"review_release ends the claim early."
 
 func addGovernanceTools(s *mcp.Server, store *memory.Store) {
-	mcp.AddTool(s, &mcp.Tool{Name: "memory_cleanup", Description: cleanupDescription, Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(false)}}, func(ctx context.Context, req *mcp.CallToolRequest, in CleanupInput) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(s, &mcp.Tool{Name: "memory_cleanup", Description: cleanupDescription, InputSchema: cueWriteSchema[CleanupInput](), Annotations: &mcp.ToolAnnotations{DestructiveHint: boolPtr(true), OpenWorldHint: boolPtr(false)}}, func(ctx context.Context, req *mcp.CallToolRequest, in CleanupInput) (*mcp.CallToolResult, any, error) {
 		out := CleanupOutput{Notice: "Management records are excluded from ordinary memory search. Preserved bodies/links/history remain readable. Fresh user confirmation is required before applying any cleanup."}
 		var err error
 		switch in.Action {
@@ -103,6 +116,22 @@ func addGovernanceTools(s *mcp.Server, store *memory.Store) {
 			r, e := store.PreviewCleanup(ctx, memory.CleanupPreview{Scope: in.Scope, Operations: []memory.CleanupOperation{{EntryID: in.EntryID, Action: "recheck", Reason: in.Note, EvidenceIDs: in.SourceIDs}}})
 			out.Plan = &r
 			err = e
+		case "review_claim":
+			out.Notice = "Recall review: judge each record as the batch's procedure says, then review_submit. review_claim again returns the next batch."
+			r, e := store.ClaimReviewBatch(ctx, in.Scope, in.ReviewCode)
+			out.Batch = &r
+			err = e
+		case "review_submit":
+			out.Notice = "Recall review: decisions are stored only when every one of them passed."
+			r, e := store.SubmitReview(ctx, in.Scope, in.ReviewCode, in.Decisions)
+			out.Review = &r
+			err = e
+		case "review_stats":
+			r, e := store.RecallStats(ctx, in.Scope)
+			out.RecallStats = &r
+			err = e
+		case "review_release":
+			err = store.ReleaseReviewClaim(ctx, in.Scope, in.ReviewCode)
 		default:
 			err = errors.New("unknown cleanup action")
 		}

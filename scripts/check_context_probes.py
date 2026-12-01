@@ -86,6 +86,10 @@ def main():
                                                  matches=[change]),
                                             dict(cue_id="read", label="Read",
                                                  evidence_refs=["context-fixture"], matches=[read])])))
+            # The record stands as a review admitted it: this file is about what a call carries.
+            with closing(sqlite3.connect(data / "memory.db", timeout=30)) as db:
+                db.execute("UPDATE entries SET recall_state=3 WHERE id=?", (saved["id"],))
+                db.commit()
             assert "tool_result_facts" in host.tool("memory_bootstrap", {})["features"]
             identity = {"service": "fixture", "connection_id": "one"}
 

@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from package import bundle_tar_mode, packaged_documentation, verified_source_commit
+from package import bundle_tar_mode, packaged_documentation, source_identity, verified_source_commit
 
 
 class OfflineBundleTests(unittest.TestCase):
@@ -23,6 +23,50 @@ class OfflineBundleTests(unittest.TestCase):
                     self.assertEqual(verified_source_commit(root, allow_dirty=True), head)
                 with patch('package.subprocess.run', return_value=clean):
                     self.assertEqual(verified_source_commit(root), head)
+
+    def test_builds_of_one_uncommitted_commit_are_told_apart_by_their_tree(self):
+        """Two test builds of the same commit differ, and the stamp says so."""
+        def run(*args):
+            return subprocess.run(['git', '-C', str(root), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run('init', '-q')
+            run('config', 'user.email', 'fixture@example.invalid')
+            run('config', 'user.name', 'fixture')
+            (root / '.gitignore').write_text('ignored/\n', encoding='utf-8')
+            (root / 'cmd').mkdir()
+            (root / 'cmd' / 'main.go').write_text('package main\n', encoding='utf-8')
+            run('add', '.')
+            run('commit', '-q', '-m', 'first')
+            head = run('rev-parse', 'HEAD')
+            committed = run('rev-parse', 'HEAD^{tree}')
+
+            # A clean tree is identified by its commit.
+            self.assertEqual(source_identity(root), (head, committed, False))
+            self.assertEqual(source_identity(root, None, True), (head, committed, False))
+
+            # An uncommitted change, tracked or not, makes another tree of the same commit.
+            (root / 'cmd' / 'main.go').write_text('package main\nfunc main() {}\n', encoding='utf-8')
+            (root / 'extra.txt').write_text('untracked', encoding='utf-8')
+            (root / 'ignored').mkdir()
+            (root / 'ignored' / 'cache.bin').write_bytes(b'not part of the build')
+            first = source_identity(root, None, True)
+            self.assertEqual(first[0], head)
+            self.assertTrue(first[2])
+            self.assertNotEqual(first[1], committed)
+            status = run('status', '--porcelain')
+
+            # The next change is yet another tree, and the checkout's index is never touched.
+            (root / 'extra.txt').write_text('changed', encoding='utf-8')
+            second = source_identity(root, None, True)
+            self.assertNotEqual(first[1], second[1])
+            self.assertEqual(run('status', '--porcelain'), status)
+            self.assertEqual(run('diff', '--cached', '--name-only'), '')
+
+            # Ignored files do not change the identity.
+            (root / 'ignored' / 'cache.bin').write_bytes(b'still ignored')
+            self.assertEqual(source_identity(root, None, True)[1], second[1])
 
     def test_archived_source_requires_matching_provenance_and_rejects_conflicting_head(self):
         sha = 'a' * 40

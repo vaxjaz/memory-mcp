@@ -65,7 +65,7 @@ func (a Adapter) Decode(raw []byte) (Event, error) {
 		return e, err
 	}
 	e.normalize()
-	if e.Name != "SessionStart" && e.Name != "UserPromptSubmit" && e.Name != "PreToolUse" && e.Name != "PostToolUse" && !(a.Name == "zcode" && e.Name == "PostToolUseFailure") {
+	if !knownEvent(a.Name, e.Name) {
 		return e, nil
 	}
 	if strings.TrimSpace(e.CWD) == "" || strings.TrimSpace(e.Session) == "" {

@@ -67,6 +67,42 @@ def verified_source_commit(root, supplied=None, allow_dirty=False):
     return head
 
 
+def working_tree(root):
+    """Tree object of the working tree as the build sees it: tracked and
+    untracked files alike, ignored files left out. It is written through a
+    temporary index, so the checkout's own index is never touched."""
+    with tempfile.TemporaryDirectory(prefix="memory-mcp-index-") as temporary:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(temporary, "index"))
+
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=root, env=env, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+
+        git("add", "-A", "--", ".")
+        return git("write-tree")
+
+
+def source_identity(root, supplied=None, allow_dirty=False):
+    """(commit, tree, dirty): the commit, the tree that is actually built, and
+    whether that tree is uncommitted.
+
+    A build from an uncommitted tree shares its commit with every other such
+    build of that commit, so a check that compares commits alone cannot tell
+    one test build from the next. The tree is what differs, and build-info
+    reports it beside the commit with source_dirty set.
+    """
+    commit = verified_source_commit(root, supplied, allow_dirty)
+    try:
+        committed = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=root,
+                                            text=True, stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.CalledProcessError):
+        committed = ""
+    if not allow_dirty or supplied or not committed:
+        return commit, committed, False
+    tree = working_tree(root)
+    return commit, tree, tree != committed
+
+
 # Keep old tags buildable when they predate the version file.
 VERSION = normalize_version(VERSION_FILE.read_text().strip() if VERSION_FILE.is_file() else "0.1.0")
 
@@ -104,16 +140,20 @@ def main():
                         help="Output directory (default: source-dir/dist)")
     parser.add_argument("--source-commit", help="Verified archived source SHA; requires matching .source-commit")
     parser.add_argument("--allow-dirty", action="store_true",
-                        help="build despite uncommitted changes; SOURCE_COMMIT then points at HEAD, not the built tree")
+                        help="build despite uncommitted changes; SOURCE_COMMIT then points at HEAD, not at the built tree, "
+                             "so the bundle also carries SOURCE_TREE and build-info reports source_dirty")
     args = parser.parse_args()
     version = args.version
     root = args.source_dir.resolve()
     if not (root / "go.mod").is_file():
         parser.error("source-dir must contain go.mod")
     try:
-        source_commit = verified_source_commit(root, args.source_commit, args.allow_dirty)
-    except ValueError as error:
+        source_commit, source_tree, source_dirty = source_identity(root, args.source_commit, args.allow_dirty)
+    except (ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
+    if source_dirty:
+        print(f"WARNING: built from an uncommitted tree. SOURCE_COMMIT {source_commit[:12]} does not identify this build; "
+              f"compare SOURCE_TREE {source_tree[:12]} or the version.", flush=True)
     dist = (args.output_dir or root / "dist").resolve()
     dist.mkdir(parents=True, exist_ok=True)
     licenses = notices(root)
@@ -126,7 +166,9 @@ def main():
             bundle.mkdir()
             exe = "memory-mcp.exe" if target_os == "windows" else "memory-mcp"
             env = dict(os.environ, GOOS=target_os, GOARCH=arch, CGO_ENABLED="0")
-            subprocess.run([GO, "build", "-buildvcs=false", "-trimpath", "-ldflags", f"-s -w -X main.version={version} -X main.buildCommit={source_commit}",
+            subprocess.run([GO, "build", "-buildvcs=false", "-trimpath", "-ldflags",
+                            f"-s -w -X main.version={version} -X main.buildCommit={source_commit} -X main.buildTree={source_tree}"
+                            + (" -X main.buildDirty=true" if source_dirty else ""),
                             "-o", str(bundle / exe), "./cmd/memory-mcp"], cwd=root, env=env, check=True)
             shutil.copy2(root / "README.md", bundle / "README.md")
             for relative, file in docs.items():
@@ -136,6 +178,7 @@ def main():
             # LF endings keep checksums and provenance verifiable on every OS;
             # a Windows text-mode CRLF breaks `sha256sum -c` and strict compares.
             (bundle / "SOURCE_COMMIT").write_text(source_commit + "\n", newline="\n")
+            (bundle / "SOURCE_TREE").write_text(source_tree + "\n", newline="\n")
             (bundle / "THIRD_PARTY_NOTICES.txt").write_text(licenses, newline="\n")
             (bundle / "mcp.example.json").write_text(json.dumps({"mcpServers": {"decision-memory": {
                 "command": "REPLACE_WITH_ABSOLUTE_PATH_TO_" + exe, "args": ["serve"]}}}, indent=2) + "\n", newline="\n")
@@ -154,6 +197,7 @@ def main():
     source = dist / f"memory-mcp-{version}-source.zip"
     with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr(f"memory-mcp-{version}/.source-commit", source_commit + "\n")
+        z.writestr(f"memory-mcp-{version}/.source-tree", source_tree + "\n")
         for file in sorted(root.rglob("*")):
             relative = file.relative_to(root)
             if file.is_file() and relative.parts[0] in {"go.mod", "go.sum", "README.md", ".gitignore", ".github", "cmd", "internal", "docs", "scripts"} and "__pycache__" not in relative.parts:
@@ -169,6 +213,7 @@ def main():
             for relative, file in docs.items():
                 z.write(file, relative)
             z.writestr("SOURCE_COMMIT", source_commit + "\n")
+            z.writestr("SOURCE_TREE", source_tree + "\n")
             z.writestr("SHA256SUMS", checksums)
             for artifact in artifacts:
                 z.write(artifact, "packages/" + artifact.name)

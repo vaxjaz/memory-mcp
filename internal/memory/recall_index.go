@@ -72,7 +72,9 @@ func indexRecallEntry(ctx context.Context, tx *sql.Tx, e Entry) error {
 		}
 	}
 	add(e.Title, 3)
-	if len(entryCues(e)) == 0 {
+	// A compact experience is retrieved through its structured projection even
+	// before it has cues; only plain prose needs the body text indexed here.
+	if len(entryCues(e)) == 0 && (e.Profile == nil || e.Profile.Experience == nil) {
 		add(e.Body, 1)
 	}
 	if e.Profile != nil {
@@ -186,7 +188,7 @@ func migrateRecall(tx *sql.Tx) error {
 }
 
 func qualifiedEntryColumns(alias string) string {
-	return alias + "." + strings.ReplaceAll(columns, ",", ","+alias+".")
+	return alias + "." + strings.ReplaceAll(baseColumns, ",", ","+alias+".")
 }
 
 // Unsearchable terms (single Han characters, terms that split into single
@@ -436,6 +438,10 @@ func sortRecall(items []recallRank) {
 		a, b := items[i], items[j]
 		if a.Forced != b.Forced {
 			return a.Forced
+		}
+		// Records allowed to interrupt rank ahead of pending, shadow and silent ones.
+		if admittedA, admittedB := recallMayInterrupt(a.Entry.RecallState), recallMayInterrupt(b.Entry.RecallState); admittedA != admittedB {
+			return admittedA
 		}
 		if a.Exact != b.Exact {
 			return a.Exact > b.Exact

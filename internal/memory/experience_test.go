@@ -106,10 +106,7 @@ func TestExperienceAdmissionRejectsDriftAndEscapingSources(t *testing.T) {
 
 func TestExperienceMatchingRequiresIndependentFeaturesAndRelocatesOnly(t *testing.T) {
 	s, project, in := experienceFixture(t)
-	r, err := s.RecordExperience(ctx, in)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := recordAdmitted(t, s, in)
 	if found, _ := s.MatchExperiences(ctx, in.Scope, "LYN"); len(found) != 0 {
 		t.Fatal("domain alone became a gate")
 	}
@@ -146,7 +143,7 @@ func TestExperienceMatchingRequiresIndependentFeaturesAndRelocatesOnly(t *testin
 
 func TestExperienceChallengeUsesNativeDeliveryNotTurnOrGeneration(t *testing.T) {
 	s, project, in := experienceFixture(t)
-	s.RecordExperience(ctx, in)
+	recordAdmitted(t, s, in)
 	matches, _ := s.MatchExperiences(ctx, in.Scope, "LYN 创建准入")
 	s.ExperienceStartTurn(ctx, "codex", in.Scope, "session", "turn-1", "event-1")
 	c, err := s.ChallengeExperience(ctx, "codex", in.Scope, "session", "turn-1", project, matches)
@@ -198,7 +195,7 @@ func TestExperienceChallengeUsesNativeDeliveryNotTurnOrGeneration(t *testing.T) 
 
 func TestExperienceChallengeConcurrencyAndExpiry(t *testing.T) {
 	s, project, in := experienceFixture(t)
-	s.RecordExperience(ctx, in)
+	recordAdmitted(t, s, in)
 	matches, _ := s.MatchExperiences(ctx, in.Scope, "LYN 创建准入")
 	s.ExperienceStartTurn(ctx, "zcode", in.Scope, "session", "", "native-event")
 	var wg sync.WaitGroup

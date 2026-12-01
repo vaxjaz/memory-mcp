@@ -15,6 +15,12 @@ import time
 from smoke import Host, rejects_cue_text
 
 
+def admit(data, *ids):
+    """Stand in for a review that admitted these records: this file is about the hook protocol."""
+    with closing(sqlite3.connect(data / "memory.db", timeout=30)) as db:
+        db.execute("UPDATE entries SET recall_state=3 WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)
+        db.commit()
+
 
 def check_zcode_probe_matrix(host, hook, scope, project, data, sql_tool, cue_text_rejected):
     sql = "SELECT PRIVATE_SQL_MARKER FROM information_schema.columns"
@@ -44,6 +50,9 @@ def check_zcode_probe_matrix(host, hook, scope, project, data, sql_tool, cue_tex
         authored["experience"]["cues"][0]["text"] = "Fixture requires a prior metadata query"
         rejected = host.tool("memory_experience_record", authored, expect_error=True)
         assert "experience.cues[0].text" in rejected["content"][0]["text"], rejected
+    # A new record waits for its review; this matrix replays the hooks, so the record stands as admitted.
+    assert saved["trigger_preview"]["record_status"] == "pending", saved
+    admit(data, saved["id"])
 
     for label, tool, args, expected in (
             ("bash-command", "Bash", {"command": "grep information_schema fixture.sql"}, True),
@@ -104,6 +113,9 @@ def check_zcode_probe_matrix(host, hook, scope, project, data, sql_tool, cue_tex
     entrances.append("SELECT")
     updated = host.tool("memory_experience_record", dict(case, previous_id=saved["id"]))
     assert updated["id"] == saved["id"], updated
+    # An alias update that changes the match rules was not reviewed with the record: it waits again.
+    assert updated["trigger_preview"]["record_status"] == "pending", updated
+    admit(data, saved["id"])
     for label, command, expected in (
             ("explicit-select", "grep select fixture.sql", True),
             ("select-substring", "grep SELECTED fixture.sql", False),
@@ -226,10 +238,23 @@ def main():
                 if not rejects_cue_text(binary):
                     draft["experience"]["cues"][0]["text"] = "合成多入口实验中本地调用未覆盖另一入口的准入条件。"
                 saved = host.tool("memory_experience_record", draft)
+                admit(data, saved["id"])
                 # Exercise the actual managed matcher and runtime using the same
                 # bootstrap example across all adapters, with the actual scope.
                 probes = data / "tool-probes.json"
-                template = json.loads(boot["guide"].split("```json\n", 1)[1].split("\n```", 1)[0])
+
+                def guide_rules():
+                    """The guide's rule file: the first JSON block that is one, whatever is printed before it."""
+                    for block in boot["guide"].split("```json\n")[1:]:
+                        try:
+                            document = json.loads(block.split("\n```", 1)[0])
+                        except ValueError:
+                            continue
+                        if isinstance(document, dict) and "projects" in document:
+                            return document
+                    raise AssertionError("the guide no longer shows a rule file")
+
+                template = guide_rules()
                 probes.write_text(json.dumps({"projects": {scope: template["projects"]["project:example/team-repo"]}}),
                                   encoding="utf-8")
                 stale = cli("doctor", *options)

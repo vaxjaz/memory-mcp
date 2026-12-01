@@ -12,6 +12,7 @@ func TestExplicitCueMigrationPreservesHistoryAndRequiresReviewedCues(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	admitForDelivery(t, s, active.ID)
 	if err := s.ExperienceStartTurn(ctx, "codex", in.Scope, "consumer", "t1", "e1"); err != nil {
 		t.Fatal(err)
 	}
@@ -105,9 +106,9 @@ func TestExplicitCueMigrationPreservesHistoryAndRequiresReviewedCues(t *testing.
 		t.Fatal("profile still contains obsolete fields", stale, err)
 	}
 	pendingInput.PreviousID = pending.ID
-	revised, err := upgraded.RecordExperience(ctx, pendingInput)
-	if err != nil || revised.RootID != pending.RootID || revised.ID == pending.ID {
-		t.Fatal("reviewed cue did not create a revision", revised, err)
+	revised := recordAdmitted(t, upgraded, pendingInput)
+	if revised.RootID != pending.RootID || revised.ID == pending.ID {
+		t.Fatal("reviewed cue did not create a revision", revised)
 	}
 	matches, err = upgraded.MatchExperiences(ctx, in.Scope, "LYN 创建准入")
 	if err != nil || len(matches) != 2 {

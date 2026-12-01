@@ -119,6 +119,15 @@ type ExperienceMatch struct {
 	entry    *Entry
 }
 
+// RecallState is the recall state of the matched current version. A shadow
+// match is counted and logged; the hook keeps it away from delivery.
+func (m ExperienceMatch) RecallState() int {
+	if m.entry == nil {
+		return RecallLegacy
+	}
+	return m.entry.RecallState
+}
+
 // shortFact is the one-line fact or counterexample a new-association reminder
 // quotes. It shares the first body delivery's path: experiences quote THIS
 // version's body (fact, or counterexample with its stored qualifiers), never
