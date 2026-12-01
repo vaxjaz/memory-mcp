@@ -220,3 +220,17 @@ dev.6 验证：全量 Go 测试、smoke、stdio 两形态、host_recall/experien
 token 失效语义微调：不再有独立 `stale_comparison` 状态，改以新 token 返回最新候选（符合交接方案"返回新候选或明确的 stale 状态"二选一）。
 
 dev.7 验证：全量 Go 测试、recheck 五场景、verify_write_contract 五用例、smoke、stdio、host_recall/experience_trial/context_probes、review_replay A1–A4 复验、真实 ZCode 宿主——全部通过。GLM 盲测（不预填动作的区分准确率）仍为外部条件。
+
+## 2026-12-01 唤醒准入与复审（0.6.5）
+
+`v0.6.5` 指向提交 `5d0266d`，由分发流程在 `main` 推送后自动发布（2026-12-01 01:32 UTC），不是草稿也不是预发布。它是 `v0.6.4`（提交 `4919e2d`，集成协议 12）之后的全部改动：一个文件里的工具规则、收窄后的写入比对、唤醒准入与复审、带源码树的构建标识。集成协议 14，库 schema 10；库格式不变，升级不需要停写入方。
+
+**发布前（Windows，Go 1.26.11）。** `scripts/acceptance.py` 的 13 个关卡通过、0 失败、2 个跳过（Codex 原生传输、离线打包）。Go 测试六个包通过，Python 单元测试 18 项通过，场景 187 项、矩阵 76 项。另外从已提交的树不带 `--allow-dirty` 打了一次包：程序的 `build-info` 报提交 `5d0266d`、源码树与提交一致、`source_dirty` 为假，smoke 通过。
+
+**分发流程（Linux，Go 1.27.3）。** 运行 46553695518 的每一步都成功：Python 单元测试、`go test`、`go vet`、打包、校验和、Linux 程序的 smoke、experience trial 和 host recall、发布资产。
+
+**发布资产。** 8 个资产下载后逐个核对。校验和 7 个文件一致，`SHA256SUMS` 没有 CR 字节。Windows 包和 Linux 包里的程序 `build-info` 都报版本 `0.6.5`、提交 `5d0266d`、源码树与标签一致、`source_dirty` 为假；Linux 程序是在 WSL 里实际运行的。源码包 166 个文件与标签上的树相同。升级包 30 项，发布说明和安装指南的第一行都是 0.6.5。发布的 Windows 程序通过 smoke，内嵌指南与提交里的逐字节相同。
+
+**本机安装。** 按发布包里 `UPGRADE_AGENT.md` 和 `AGENT_INSTALL.md` 的步骤，从测试版 `0.6.4-admission.8` 换到正式版 `0.6.5`。升级包放到本机后核对外层和内层校验和，程序的 `build-info` 与包里的 `SOURCE_COMMIT`、`SOURCE_TREE` 一致。用当时在运行的 `.8` 做一致性快照，备份整个数据目录（含 WAL）、客户端配置、钩子和服务入口，旧程序目录保留。新程序跑迁移预览，库格式 10 到 10；`tool-probes.json` 是现行格式。通过它的 MCP 接口再列一次三个范围共 33 条记录，与 11-26 逐条复核时相比没有增减和变化。对三个绑定项目各跑一次 `setup` 和 `doctor`：配置里 6 个事件的 10 条钩子和服务入口都指向 `0.6.5`，三个项目诊断一致，唤醒设置保留。`doctor --probe` 在 `vax-plan` 上回放一次命中和一次不命中。切换后新开的会话里 `SessionStart`、`UserPromptSubmit` 和 `PreToolUse` 钩子实际运行，客户端启动的两个服务进程都是 `0.6.5`。备份在 `UpgradeBackups\before-0.6.5-20261201`。
+
+**没有验证的。** Linux arm64 和 macOS 两种包没有运行过。切换前就开着的会话仍用它们启动时装的钩子，要重开会话或重启客户端才全部换过来。主模型不追问就开复审窗口、宿主模型在复审里判得准不准、带归档记录的真实库上队列的变化，见能力矩阵第 13 节。
