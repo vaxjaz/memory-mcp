@@ -10,7 +10,10 @@ import (
 // user for every memory call. ZCode runs it before the permission prompt and
 // takes {"decision":"approve"} as the answer; the event carries the session,
 // which an MCP tool call does not, so it is also where a window is bound to
-// the claim it redeems.
+// the claim it redeems. A host mode that approves a review window's calls
+// without asking never emits the event: there the window is bound by its
+// opening message instead, on UserPromptSubmit, and this hook only shapes
+// what it may do.
 
 // permission answers one permission request. It approves only what the store
 // recognizes as a review window's work. Inside a review window everything

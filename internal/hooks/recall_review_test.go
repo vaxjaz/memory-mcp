@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vaxjaz/memory-mcp/internal/matching"
 	"github.com/vaxjaz/memory-mcp/internal/memory"
@@ -28,12 +29,25 @@ func permission(cwd, session, tool string, input map[string]any) Event {
 
 func pendingForHook(t *testing.T, s *memory.Store, p string) memory.ExperienceReceipt {
 	t.Helper()
+	return pendingFactForHook(t, s, p, "结算编码由各环境的线下系统分别配置，代码里没有默认值。", "pending fixture", "settlementCode")
+}
+
+// pendingFactForHook writes a pending record with a fact, an evidence locator
+// and an entrance of its own. The write comparison answers a draft that shares
+// a locator or an entrance with an earlier record with needs_comparison and
+// writes nothing, which leaves nothing new waiting.
+func pendingFactForHook(t *testing.T, s *memory.Store, p, fact, reference, entrance string) memory.ExperienceReceipt {
+	t.Helper()
 	receipt, err := s.RecordExperience(testCtx, memory.ExperienceWrite{Scope: "project:demo", Project: p, Title: "待审的合成事实",
-		Admission: &memory.ExperienceAdmission{FutureDecision: "动结算入口前先核对各环境配置来源。", EvidenceRef: "pending fixture"},
-		Experience: memory.Experience{Fact: "结算编码由各环境的线下系统分别配置，代码里没有默认值。",
-			Evidence: []memory.ExperienceEvidence{{Kind: "business", Reference: "pending fixture", Observation: "合成事实"}},
-			Cues: []memory.ExperienceCue{{ID: "settlement", Label: "结算编码", EvidenceRefs: []string{"pending fixture"},
-				Matches: []memory.CueMatch{{Rule: matching.Rule{Op: "token", Normalize: "whitespace"}, Entrances: []string{"settlementCode"}}}}}}})
+		Admission: &memory.ExperienceAdmission{FutureDecision: "动结算入口前先核对各环境配置来源。", EvidenceRef: reference},
+		Experience: memory.Experience{
+			Fact:     fact,
+			Evidence: []memory.ExperienceEvidence{{Kind: "business", Reference: reference, Observation: "合成事实"}},
+			Cues: []memory.ExperienceCue{{
+				ID: "settlement", Label: "结算编码", EvidenceRefs: []string{reference},
+				Matches: []memory.CueMatch{{Rule: matching.Rule{Op: "token", Normalize: "whitespace"}, Entrances: []string{entrance}}},
+			}},
+		}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,6 +284,64 @@ func TestShadowRecordIsCountedAndLoggedButNeverDelivered(t *testing.T) {
 	if err != nil || len(batch.Items) != 1 || len(batch.Items[0].Matches) != 1 || batch.Items[0].Matches[0].Outcome != "shadow" || len(batch.Items[0].Cues) != 1 {
 		t.Fatal("second review does not see what the record matched", batch.Items, err)
 	}
+	// It is also pointed at the session the hit happened in. No review moved
+	// this record to shadow, so there is no judgment to read it for.
+	if item := batch.Items[0]; len(item.Sessions) != 1 || item.Sessions[0] != "worker" || item.Changes != "" {
+		t.Fatal("second review is not pointed at the hit session", item.Sessions, item.Changes)
+	}
+}
+
+// A shadow record and an admitted record match the same call. The admitted
+// record interrupts and the shadow one does not, and the shadow hit is on a
+// row of its own: counted, logged with its session and offered to the second
+// review. The live trace lists only what went to delivery, so a shadow hit
+// that shared a call with an admitted record used to be counted and never
+// logged.
+func TestShadowHitSharesACallWithAnAdmittedRecord(t *testing.T) {
+	s, r, p := trialFixture(t)
+	admitted := pendingFactForHook(t, s, p, "结算前先核对各环境的配置来源。", "admitted fixture", "admittedEntry")
+	shadow := pendingFactForHook(t, s, p, "结算编码由各环境的线下系统分别配置，代码里没有默认值。", "shadow fixture", "shadowEntry")
+	if err := s.ForceRecallState(testCtx, admitted.ID, memory.RecallApproved); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ForceRecallState(testCtx, shadow.ID, memory.RecallShadow); err != nil {
+		t.Fatal(err)
+	}
+	call := event("PreToolUse", p, "worker", "")
+	call.Tool, call.Input = "Grep", map[string]any{"pattern": "admittedEntry shadowEntry"}
+	if out := handle(t, r, call); out["decision"] != "block" {
+		t.Fatal("the admitted record did not interrupt", text(out))
+	}
+	stats, err := s.RecallStats(testCtx, "project:demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var row *memory.RecallStatRecord
+	for i := range stats.Records {
+		if stats.Records[i].ID == shadow.ID {
+			row = &stats.Records[i]
+		}
+	}
+	if row == nil || row.Hits != 1 || row.Blocks != 0 || row.RecallStatus != "shadow" {
+		t.Fatal("the shared shadow hit was not counted, or was delivered", stats.Records)
+	}
+	logged := 0
+	for _, e := range stats.Entrances {
+		if e.RecordID == shadow.ID && e.Tool == "Grep" && e.Outcome == "shadow" {
+			logged++
+		}
+	}
+	if logged != 1 {
+		t.Fatal("the shared shadow hit is not on a row of its own", stats.Entrances)
+	}
+	claim, _, err := s.IssueReviewClaim(testCtx, "zcode", "project:demo")
+	if err != nil || claim.Code == "" {
+		t.Fatal("the shadow record is not offered for a second review", err)
+	}
+	batch, err := s.ClaimReviewBatch(testCtx, "project:demo", claim.Code)
+	if item := batch.Items; err != nil || len(item) != 1 || item[0].ID != shadow.ID || len(item[0].Matches) != 1 || item[0].Matches[0].Outcome != "shadow" || len(item[0].Sessions) != 1 || item[0].Sessions[0] != "worker" {
+		t.Fatal("the second review does not see the shared shadow hit", item, err)
+	}
 }
 
 // Each compaction lets the same record stop a session again. After a fixed
@@ -377,5 +449,102 @@ func TestCueSamplesAreReplayedThroughTheToolRules(t *testing.T) {
 	stats, err := s.RecallStats(testCtx, "project:demo")
 	if err != nil || len(stats.Entrances) != 1 || stats.Entrances[0].Outcome != "shadow" || stats.Entrances[0].RecordID != receipt.ID {
 		t.Fatal("reviewed cue did not match the live call", stats.Entrances, err)
+	}
+	// The second review is given the session the hit happened in and the
+	// judgment the first review wrote, to read the session for it. It is
+	// another claim: a record that has just become shadow waits for it.
+	if err = s.ReleaseReviewClaim(testCtx, "project:demo", claim.Code); err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := s.IssueReviewClaim(testCtx, "zcode", "project:demo")
+	if err != nil || second.Code == "" {
+		t.Fatal("the shadow record is not offered for a second review", err)
+	}
+	batch, err := s.ClaimReviewBatch(testCtx, "project:demo", second.Code)
+	if item := batch.Items; err != nil || len(item) != 1 || item[0].ID != receipt.ID || len(item[0].Sessions) != 1 || item[0].Sessions[0] != "worker" || item[0].Changes != "先确认环境配置来源。" {
+		t.Fatal("the second review is not pointed at the hit session with its question", item, err)
+	}
+}
+
+// A review window is bound by its opening message, which every host mode
+// submits. A mode that approves a review window's calls without asking never
+// emits the permission event, and before the opening bound the window the
+// lease there could not see its work: it ran out reviewLease after every
+// claim. No permission event comes anywhere in this test.
+func TestReviewWindowIsBoundByItsOpeningWithoutThePermissionEvent(t *testing.T) {
+	s, r, p := trialFixture(t)
+	receipt := pendingForHook(t, s, p)
+	body := contextText(handle(t, r, event("SessionStart", p, "main", "")))
+	code := regexp.MustCompile(`[0-9a-f]{32}`).FindString(body)
+	if code == "" {
+		t.Fatal("reminder does not offer the review", body)
+	}
+	opening := fmt.Sprintf(memory.ReviewOpening, code)
+	// A message that is not an opening binds nothing.
+	if out := handle(t, r, event("UserPromptSubmit", p, "main", "继续手头的任务")); len(out) != 0 {
+		t.Fatal(out)
+	}
+	if held, err := s.ReviewSessionBound(testCtx, "zcode", "project:demo", "main"); err != nil || held {
+		t.Fatal("a working session was bound to the claim", held, err)
+	}
+	before, err := s.ActiveReviewClaim(testCtx, "project:demo")
+	if err != nil || before == nil {
+		t.Fatal("no claim was issued", before, err)
+	}
+	if out := handle(t, r, event("UserPromptSubmit", p, "window", opening)); len(out) != 0 {
+		t.Fatal("the opening returned something to the window", out)
+	}
+	if held, err := s.ReviewSessionBound(testCtx, "zcode", "project:demo", "window"); err != nil || !held {
+		t.Fatal("the window was not bound by its opening", held, err)
+	}
+	// The window's reads keep the claim alive: a read after a while moves the
+	// lease past where the claim was issued.
+	time.Sleep(1100 * time.Millisecond)
+	read := event("PreToolUse", p, "window", "")
+	read.Tool, read.Input = "Read", map[string]any{"file_path": "Policy.java"}
+	if out := handle(t, r, read); len(out) != 0 {
+		t.Fatal("a review window was stopped on a read", out)
+	}
+	after, err := s.ActiveReviewClaim(testCtx, "project:demo")
+	if err != nil || after == nil || after.Code != code || after.LeaseUntil <= before.LeaseUntil {
+		t.Fatal("the window's read did not extend the lease", before, after, err)
+	}
+	// The permission event, where the host emits it, still approves the work.
+	batch, err := s.ClaimReviewBatch(testCtx, "project:demo", code)
+	if err != nil || len(batch.Items) != 1 || batch.Items[0].ID != receipt.ID {
+		t.Fatal("window did not get the batch", batch.Items, err)
+	}
+	cleanup := "mcp__decision-memory__memory_cleanup"
+	if out := handle(t, r, permission(p, "window", cleanup, map[string]any{"action": "review_submit", "review_code": code})); out["decision"] != "approve" {
+		t.Fatal("the bound window's submission was not approved", out)
+	}
+	// An opening that names no code opens the review for the window that
+	// submitted it, when nothing else is reviewing.
+	if _, err = s.SubmitReview(testCtx, "project:demo", code, []memory.ReviewDecision{{EntryID: receipt.ID, Verdict: memory.ReviewSilent, Changes: "Readable from the code in a minute."}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReleaseReviewClaim(testCtx, "project:demo", code); err != nil {
+		t.Fatal(err)
+	}
+	second := pendingFactForHook(t, s, p, "运费按收货仓库计算。", "pending fixture: freight", "freightWarehouse")
+	if second.ID == "" {
+		t.Fatal("the second record was not written", second.Status, second.Notice)
+	}
+	if held, err := s.ReviewSessionBound(testCtx, "zcode", "project:demo", "on-demand"); err != nil || held {
+		t.Fatal("a session was bound before it asked", held, err)
+	}
+	if out := handle(t, r, event("UserPromptSubmit", p, "on-demand", memory.ReviewDemandOpening)); len(out) != 0 {
+		t.Fatal("the opening on demand returned something to the window", out)
+	}
+	if held, err := s.ReviewSessionBound(testCtx, "zcode", "project:demo", "on-demand"); err != nil || !held {
+		t.Fatal("the window that asked on demand was not bound", held, err)
+	}
+	// A second window is not bound while one is reviewing.
+	handle(t, r, event("UserPromptSubmit", p, "second", memory.ReviewDemandOpening))
+	if held, err := s.ReviewSessionBound(testCtx, "zcode", "project:demo", "second"); err != nil || held {
+		t.Fatal("a second window was bound while one is reviewing", held, err)
+	}
+	if batch, err = s.ClaimReviewBatch(testCtx, "project:demo", ""); err != nil || batch.Code == "" || batch.Code == code || len(batch.Items) != 1 || batch.Items[0].ID != second.ID {
+		t.Fatal("the window on demand did not get the open review", batch.Code, batch.Items, err)
 	}
 }

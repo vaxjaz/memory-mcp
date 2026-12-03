@@ -4,7 +4,7 @@ When the user asks for installation or upgrade, carry out the steps for the actu
 
 Every tool, parameter, command and command flag is listed in [API.md](API.md); the acceptance suite checks that file against the program. `memory-mcp <command> --help` lists the parameters of that command alone, and a parameter that belongs to another command is an error. [CAPABILITY_MATRIX.md](CAPABILITY_MATRIX.md) states what is supported and how each item was verified.
 
-The embedded guide's **Function model** section names the runtime functions: `W(x)` write judgment, `R(x, M)` recall, `F(j, E, m)` hot fusion and `P` verification budget. W and R run inside the service; F and P run in the host. Since 0.6.4, W compares before a write and refuses cues that could never fire, and R reads one file of tool rules with path ownership and array parameters. 0.6.5 adds recall admission: a record written now waits for a recall review before it interrupts.
+The embedded guide's **Function model** section names the runtime functions: `W(x)` write judgment, `R(x, M)` recall, `F(j, E, m)` hot fusion and `P` verification budget. W and R run inside the service; F and P run in the host. Since 0.6.4, W compares before a write and refuses cues that could never fire, and R reads one file of tool rules with path ownership and array parameters. 0.6.5 adds recall admission: a record written now waits for a recall review before it interrupts. 0.6.6 binds a review window by its opening message, so its claim stays alive while it works in every session mode, and accepts its submission after the lease ran out when no other review took the records.
 
 ## Select the path and verify the package
 
@@ -33,9 +33,9 @@ The embedded guide's **Function model** section names the runtime functions: `W(
 
    Which libraries need the apply step:
 
-   | Library written by | Schema | With the 0.6.5 executable |
+   | Library written by | Schema | With the 0.6.6 executable |
    | --- | --- | --- |
-   | 0.6.4 (dev.1 and later), 0.6.5 | 10 | Opens directly |
+   | 0.6.4 (dev.1 and later), 0.6.5, 0.6.6 | 10 | Opens directly |
    | 0.6.3 release, 0.6.4-dev.11 to dev.13 | 9 | `--apply --backup` |
    | 0.6.3-dev.10 | 8 | `--apply --backup` |
    | 0.6.2, and 0.6.3 development builds before dev.10 | 7 and below | `--apply --backup`; run the preview first and keep the rollback baseline. Their tool registration format was retired, see the end of **Register a custom tool** |

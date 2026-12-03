@@ -157,6 +157,13 @@ func countHistoricalHits(ctx context.Context, q reviewQuerier) error {
 const reviewNotLeased = ` AND NOT EXISTS (SELECT 1 FROM review_claims c, json_each(c.entry_ids) je
   WHERE c.scope=entries.scope AND c.state IN ('issued','redeemed') AND c.expires>? AND je.value=entries.id)`
 
+// reviewNotHeld is reviewNotLeased for a code issued again after its lease ran
+// out. A claim a session start issued and nobody took holds nothing against
+// it: only a review that is under way does, a claim another window redeemed or
+// one a window was opened for.
+const reviewNotHeld = ` AND NOT EXISTS (SELECT 1 FROM review_claims c, json_each(c.entry_ids) je
+  WHERE c.scope=entries.scope AND c.state IN ('issued','redeemed') AND c.expires>? AND (c.state='redeemed' OR c.opener<>'') AND je.value=entries.id)`
+
 const reviewIsExperience = ` AND needs_review=0 AND EXISTS (SELECT 1 FROM entry_profiles p WHERE p.entry_id=entries.id AND json_type(p.profile_json,'$.experience')='object')`
 
 // reviewIsActive keeps archived and superseded records out of a review: they
@@ -188,10 +195,25 @@ var reviewClasses = []struct{ from, order string }{
 // of them. Records an unexpired claim holds, and those this claim already
 // decided, are left out.
 func reviewQueue(ctx context.Context, q dbQuerier, scope, claim string, now int64, limit int) ([]string, error) {
+	return reviewQueueWhere(ctx, q, scope, claim, now, limit, reviewNotLeased, []string{})
+}
+
+// reviewQueueWhere is reviewQueue with the rule for what holds a record, and
+// records to leave out besides the ones the claim decided.
+func reviewQueueWhere(ctx context.Context, q dbQuerier, scope, claim string, now int64, limit int, held string, skip []string) ([]string, error) {
 	decided := ` AND id NOT IN (SELECT entry_id FROM review_decisions WHERE claim_code=?)`
+	args := []any{scope, now, claim}
+	if len(skip) > 0 {
+		encoded, err := encodeReviewIDs(skip)
+		if err != nil {
+			return nil, err
+		}
+		decided += ` AND id NOT IN (SELECT value FROM json_each(?))`
+		args = append(args, encoded)
+	}
 	ids := []string{}
 	for _, class := range reviewClasses {
-		rows, err := q.QueryContext(ctx, "SELECT id"+class.from+reviewNotLeased+decided+class.order+" LIMIT ?", scope, now, claim, limit-len(ids))
+		rows, err := q.QueryContext(ctx, "SELECT id"+class.from+held+decided+class.order+" LIMIT ?", append(append([]any{}, args...), limit-len(ids))...)
 		if err != nil {
 			return nil, err
 		}
@@ -333,6 +355,15 @@ func (s *Store) ReleaseReviewClaim(ctx context.Context, scope, code string) erro
 		return err
 	}
 	if n, _ := result.RowsAffected(); n == 0 {
+		// A code this project never issued is refused in the words of the other
+		// review actions, so a window that mistyped it is told what to copy.
+		var known int
+		if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM review_claims WHERE code=? AND scope=?", code, scope).Scan(&known); err != nil {
+			return err
+		}
+		if known == 0 {
+			return errors.New(unknownReviewCode(ctx, s.db, scope, code))
+		}
 		return errors.New("no active review claim has the code in this project; it expired, was released, or belongs to another project")
 	}
 	return nil
@@ -434,7 +465,7 @@ func (s *Store) RedeemReviewOnDemand(ctx context.Context, host, scope, session s
 	if opener == session {
 		return false, nil
 	}
-	if ok, er := redeemReviewCode(ctx, tx, host, scope, session, code, now); er != nil || !ok {
+	if ok, _, er := redeemReviewCode(ctx, tx, host, scope, session, code, now); er != nil || !ok {
 		return false, er
 	}
 	return true, tx.Commit()
@@ -445,53 +476,229 @@ func (s *Store) RedeemReviewOnDemand(ctx context.Context, host, scope, session s
 //
 //   - an issued claim, or the claim this session already holds, is renewed;
 //   - a claim that ran out or was released is issued again under its code when
-//     nothing else holds the queue, so a code quoted in an older session still
-//     opens a review;
+//     no other review is under way, so a code quoted in an older session still
+//     opens a review. It keeps the batch its window was working on;
 //   - a claim another session holds is left alone.
 //
-// An empty session redeems without binding, for the tool call itself, which
-// arrives without a session: the permission hook binds the session just before.
-func redeemReviewCode(ctx context.Context, q reviewQuerier, host, scope, session, code string, now time.Time) (bool, error) {
+// refusal says why ok is false, in words a review window can act on. An empty
+// session redeems without binding, for the tool call itself, which arrives
+// without a session: the permission hook and the window's opening bind it.
+func redeemReviewCode(ctx context.Context, q reviewQuerier, host, scope, session, code string, now time.Time) (ok bool, refusal string, err error) {
 	if code == "" {
-		return false, nil
+		return false, "no review code was given", nil
 	}
 	if err := expireReviewClaims(ctx, q, now.Unix()); err != nil {
-		return false, err
+		return false, "", err
 	}
 	var state, bound string
-	err := q.QueryRowContext(ctx, "SELECT state,session FROM review_claims WHERE code=? AND scope=?", code, scope).Scan(&state, &bound)
+	var leaseEnd int64
+	err = q.QueryRowContext(ctx, "SELECT state,session,expires FROM review_claims WHERE code=? AND scope=?", code, scope).Scan(&state, &bound, &leaseEnd)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return false, unknownReviewCode(ctx, q, scope, code), nil
 	}
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	switch {
 	case state == reviewIssued && bound == "", state == reviewRedeemed && (bound == "" || bound == session || session == ""):
 	case state == reviewExpired || state == reviewReleased:
-		var active int
-		if err = q.QueryRowContext(ctx, "SELECT count(*) FROM review_claims WHERE scope=? AND state IN ('issued','redeemed')", scope).Scan(&active); err != nil || active > 0 {
-			return false, err
+		// Only a review that is under way holds the queue. A claim a session
+		// start issued and nobody took does not: it is released below, once
+		// there is something to issue again.
+		holding, er := reviewUnderWay(ctx, q, scope, code)
+		if er != nil {
+			return false, "", er
 		}
-		// Records this code already judged stay out: they keep their place in
-		// the queue for the next code.
-		ids, er := reviewQueue(ctx, q, scope, code, now.Unix(), reviewBatchSize)
-		if er != nil || len(ids) == 0 {
-			return false, er
+		if holding {
+			return false, claimEnded(state, leaseEnd) + " and another review window holds the project's queue; do not submit for this code again", nil
 		}
+		ids, er := reviewBatchToResume(ctx, q, scope, code, now.Unix())
+		if er != nil {
+			return false, "", er
+		}
+		if len(ids) == 0 {
+			return false, claimEnded(state, leaseEnd) + " and nothing is left to review for it", nil
+		}
+		if er = releaseUntakenClaims(ctx, q, scope, code); er != nil {
+			return false, "", er
+		}
+		// Records this code already judged stay out. The session keeps the
+		// claim: the window that worked on the batch is the one resuming it.
 		encoded, _ := json.Marshal(ids)
-		if _, err = q.ExecContext(ctx, "UPDATE review_claims SET entry_ids=?,session='',round=1,created_at=? WHERE code=?", string(encoded), now.Format(time.RFC3339Nano), code); err != nil {
-			return false, err
+		if _, err = q.ExecContext(ctx, "UPDATE review_claims SET entry_ids=?,round=1,created_at=? WHERE code=?", string(encoded), now.Format(time.RFC3339Nano), code); err != nil {
+			return false, "", err
 		}
 	default:
-		return false, nil
+		return false, fmt.Sprintf("the claim is held by another review window until %s", time.Unix(leaseEnd, 0).UTC().Format(time.RFC3339)), nil
 	}
 	// A tool call arrives with neither session nor host: it keeps both as the
 	// permission hook left them.
 	_, err = q.ExecContext(ctx, `UPDATE review_claims SET state=?,session=CASE WHEN ?='' THEN session ELSE ? END,
   host=CASE WHEN ?='' THEN host ELSE ? END,expires=? WHERE code=?`,
 		reviewRedeemed, session, session, host, host, now.Add(reviewLease).Unix(), code)
-	return err == nil, err
+	return err == nil, "", err
+}
+
+// claimEnded says why a claim is no longer active, for a refusal: its lease
+// ran out at a time, or it was released.
+func claimEnded(state string, leaseEnd int64) string {
+	if state == reviewReleased {
+		return "the claim of this code was released"
+	}
+	return fmt.Sprintf("the lease of this code ran out at %s", time.Unix(leaseEnd, 0).UTC().Format(time.RFC3339))
+}
+
+// unknownReviewCode says that the code a window sent is not one this project
+// issued, and what the window is to copy instead. A code reaches the service
+// through a person or a model retyping 32 digits, so the shape of the code
+// sent is reported when it is off. Every code the service issues has 32
+// digits, so a shorter one is a copy that lost a digit, never a claim. When
+// one claim of this project differs from the code sent by one character, the
+// refusal names it: a window that lost a digit goes on at once instead of
+// reading the refusal as a fault of the claim and waiting for its lease.
+func unknownReviewCode(ctx context.Context, q reviewQuerier, scope, code string) string {
+	shape := ""
+	if len(code) != 32 {
+		shape = fmt.Sprintf(" (a code has 32 hexadecimal digits and the code sent has %d characters, so a digit is missing or mistyped)", len(code))
+	} else if strings.Trim(code, "0123456789abcdef") != "" {
+		shape = " (a code has 32 hexadecimal digits, 0-9 and a-f)"
+	}
+	if claim, err := nearReviewCode(ctx, q, scope, code); err == nil && claim != "" {
+		return "review code " + code + " is not one this project issued" + shape + "; one claim this project issued differs from the code sent by one character: " + claim + ". Copy that code exactly"
+	}
+	return "review code " + code + " is not one this project issued" + shape + "; copy the code field of the last review_claim result exactly, or call review_claim without review_code from the review window"
+}
+
+// nearReviewCode is the one claim of a project whose code differs from the
+// code sent by one character, when there is exactly one such claim. Whoever
+// sent the code knows all but one digit of it already, so naming it gives
+// nothing away. A claim of another project is never named.
+func nearReviewCode(ctx context.Context, q reviewQuerier, scope, code string) (string, error) {
+	if code == "" {
+		return "", nil
+	}
+	rows, err := q.QueryContext(ctx, "SELECT code FROM review_claims WHERE scope=? AND length(code)=32", scope)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var near string
+	for rows.Next() {
+		var issued string
+		if err = rows.Scan(&issued); err != nil {
+			return "", err
+		}
+		if !oneCharacterApart(issued, code) {
+			continue
+		}
+		if near != "" {
+			return "", nil
+		}
+		near = issued
+	}
+	return near, rows.Err()
+}
+
+// oneCharacterApart reports whether a is b with one character deleted,
+// inserted or replaced. Codes are hexadecimal digits, so bytes are characters.
+func oneCharacterApart(a, b string) bool {
+	switch len(a) - len(b) {
+	case 0:
+		apart := 0
+		for i := 0; i < len(a); i++ {
+			if a[i] != b[i] {
+				if apart++; apart > 1 {
+					return false
+				}
+			}
+		}
+		return apart == 1
+	case 1:
+		return oneInserted(a, b)
+	case -1:
+		return oneInserted(b, a)
+	}
+	return false
+}
+
+// oneInserted reports whether longer is shorter with one character inserted.
+func oneInserted(longer, shorter string) bool {
+	i := 0
+	for i < len(shorter) && longer[i] == shorter[i] {
+		i++
+	}
+	return longer[i+1:] == shorter[i:]
+}
+
+// reviewUnderWay reports whether a review other than code holds the queue of a
+// project: a claim another window redeemed, or one a window was opened for.
+func reviewUnderWay(ctx context.Context, q reviewQuerier, scope, code string) (bool, error) {
+	var n int
+	err := q.QueryRowContext(ctx, "SELECT count(*) FROM review_claims WHERE scope=? AND code<>? AND (state=? OR (state=? AND opener<>''))", scope, code, reviewRedeemed, reviewIssued).Scan(&n)
+	return n > 0, err
+}
+
+// releaseUntakenClaims returns the records of the claims a session start
+// issued and nobody took, which is what a session start leaves behind when it
+// comes while another code's lease ran out. Such a claim holds nothing; its
+// code still opens a review later, as a code that ran out does.
+func releaseUntakenClaims(ctx context.Context, q reviewQuerier, scope, code string) error {
+	_, err := q.ExecContext(ctx, "UPDATE review_claims SET state=? WHERE scope=? AND code<>? AND state=? AND opener=''", reviewReleased, scope, code, reviewIssued)
+	return err
+}
+
+// reviewBatchToResume is what a code issued again after its lease ran out
+// takes: the records of the batch its window was working on that are still
+// live and undecided, in the claim's order, then what the claim may take next
+// from the queue.
+func reviewBatchToResume(ctx context.Context, q reviewQuerier, scope, code string, now int64) ([]string, error) {
+	var encoded string
+	if err := q.QueryRowContext(ctx, "SELECT entry_ids FROM review_claims WHERE code=? AND scope=?", code, scope).Scan(&encoded); err != nil {
+		return nil, err
+	}
+	var stored []string
+	if err := json.Unmarshal([]byte(encoded), &stored); err != nil {
+		return nil, err
+	}
+	live, err := reviewLive(ctx, q, stored)
+	if err != nil {
+		return nil, err
+	}
+	ids := []string{}
+	if len(live) > 0 {
+		kept, _ := encodeReviewIDs(live)
+		rows, err := q.QueryContext(ctx, "SELECT DISTINCT entry_id FROM review_decisions WHERE claim_code=? AND entry_id IN (SELECT value FROM json_each(?))", code, kept)
+		if err != nil {
+			return nil, err
+		}
+		decided := map[string]bool{}
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			decided[id] = true
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range live {
+			if !decided[id] {
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) >= reviewBatchSize {
+		return ids, nil
+	}
+	rest, err := reviewQueueWhere(ctx, q, scope, code, now, reviewBatchSize-len(ids), reviewNotHeld, ids)
+	if err != nil {
+		return nil, err
+	}
+	return append(ids, rest...), nil
 }
 
 // RedeemReviewCode binds the session that asked for a claim to that claim.
@@ -503,7 +710,7 @@ func (s *Store) RedeemReviewCode(ctx context.Context, host, scope, session, code
 		return false, err
 	}
 	defer tx.Rollback()
-	ok, err := redeemReviewCode(ctx, tx, host, scope, session, code, time.Now().UTC())
+	ok, _, err := redeemReviewCode(ctx, tx, host, scope, session, code, time.Now().UTC())
 	if err != nil || !ok {
 		return false, err
 	}
@@ -537,6 +744,78 @@ func (s *Store) ReviewSessionBound(ctx context.Context, host, scope, session str
 	return s.RenewReviewSession(ctx, host, scope, session)
 }
 
+// ReviewSessionWasBound reports whether a session was ever bound to a claim of
+// this project, lease run out or not. It extends nothing. It lets a window
+// whose lease ran out hand in its work without waiting for the user: the tool
+// then accepts the submission or says why not, which it knows better than a
+// refusal here.
+func (s *Store) ReviewSessionWasBound(ctx context.Context, host, scope, session string) (bool, error) {
+	if session == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM review_claims WHERE session=? AND host=? AND scope=?", session, host, scope).Scan(&n)
+	return n > 0, err
+}
+
+// ReviewOpeningFromPrompt reads the first message of a review window: ok
+// reports that it opens with 记忆复审, and code is the claim it names, or ""
+// when the review is asked for on demand.
+func ReviewOpeningFromPrompt(prompt string) (code string, ok bool) {
+	return reviewOpening(prompt)
+}
+
+// BindReviewWindow makes the session that submitted a review opening the
+// window of the claim the opening names, whatever the host's permission mode.
+// The permission event used to be the only place a session was bound to a
+// claim, and a host mode that approves a review window's calls without asking
+// never emits it: there the lease could not see the window's work and ran out
+// reviewLease after every claim. The prompt event comes in every mode.
+//
+// With a code, the session takes that claim as the permission hook would let
+// it. Without one, the review is asked for on demand: the claim nobody has
+// used, or a new one, becomes this window's, unless another window is
+// reviewing or nothing is waiting. A message that does not open with 记忆复审
+// binds nothing. refusal says why an opening did not bind.
+func (s *Store) BindReviewWindow(ctx context.Context, host, scope, session, prompt string) (bound bool, refusal string, err error) {
+	code, ok := ReviewOpeningFromPrompt(prompt)
+	if !ok || session == "" {
+		return false, "", nil
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err != nil {
+		return false, "", err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	if code == "" {
+		if err = expireReviewClaims(ctx, tx, now.Unix()); err != nil {
+			return false, "", err
+		}
+		var reviewing int
+		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM review_claims WHERE scope=? AND state=?", scope, reviewRedeemed).Scan(&reviewing); err != nil || reviewing > 0 {
+			return false, "another review window is reviewing this project", err
+		}
+		if code, err = issuedReviewCode(ctx, tx, scope, now); err != nil {
+			return false, "", err
+		}
+		if code == "" {
+			claim, _, er := issueReviewClaim(ctx, tx, host, scope, now)
+			if er != nil {
+				return false, "", er
+			}
+			code = claim.Code
+		}
+		if code == "" {
+			return false, "nothing is waiting for a review in this project", nil
+		}
+	}
+	if bound, refusal, err = redeemReviewCode(ctx, tx, host, scope, session, code, now); err != nil || !bound {
+		return false, refusal, err
+	}
+	return true, "", tx.Commit()
+}
+
 // ReviewPermission decides whether a permission request belongs to a review
 // window. It only ever approves; anything else is left to the host, and so is
 // every error, so a fault in this check can never widen access.
@@ -553,6 +832,9 @@ func (s *Store) ReviewSessionBound(ctx context.Context, host, scope, session str
 //     in the window, not in the working session that asked for it.
 //   - the other review actions and the read-only memory tools, from a session
 //     that holds an unexpired claim.
+//   - every review action, a window that holds a claim or held one, whatever
+//     became of its lease: the tool accepts a late submission or says why not,
+//     which it knows better than a refusal here.
 //
 // The two write tools and every other tool are never approved here.
 func (s *Store) ReviewPermission(ctx context.Context, host, scope, session, tool, memoryTool string, input map[string]any) (bool, error) {
@@ -583,6 +865,16 @@ func (s *Store) ReviewPermission(ctx context.Context, host, scope, session, tool
 		}
 		return s.openReviewOnDemand(ctx, host, scope, session)
 	case memoryTool == "memory_cleanup" && text("action") == "review_claim":
+		// A claim another window holds is never handed to this session on the
+		// service's word; the user decides.
+		if held, er := s.claimHeldElsewhere(ctx, scope, session, text("review_code")); er != nil || held {
+			return false, er
+		}
+		// A window that holds a claim, or held one, keeps claiming: with its
+		// code, with a code it mistyped or without one.
+		if window, er := s.reviewWindowSession(ctx, host, scope, session); er != nil || window {
+			return window, er
+		}
 		if text("review_code") == "" {
 			return s.RedeemReviewOnDemand(ctx, host, scope, session)
 		}
@@ -594,11 +886,31 @@ func (s *Store) ReviewPermission(ctx context.Context, host, scope, session, tool
 		}
 		return s.RedeemReviewCode(ctx, host, scope, session, text("review_code"))
 	case memoryTool == "memory_cleanup" && strings.HasPrefix(text("action")+" ", "review_"):
-		return s.RenewReviewSession(ctx, host, scope, session)
+		return s.reviewWindowSession(ctx, host, scope, session)
 	case memoryTool == "memory_bootstrap" || memoryTool == "memory_experience_lookup" || memoryTool == "memory_search" || memoryTool == "memory_read":
-		return s.RenewReviewSession(ctx, host, scope, session)
+		return s.reviewWindowSession(ctx, host, scope, session)
 	}
 	return false, nil
+}
+
+// reviewWindowSession approves the review work of a session that holds a
+// claim, extending it, or held one and saw its lease run out.
+func (s *Store) reviewWindowSession(ctx context.Context, host, scope, session string) (bool, error) {
+	if held, err := s.RenewReviewSession(ctx, host, scope, session); held || err != nil {
+		return held, err
+	}
+	return s.ReviewSessionWasBound(ctx, host, scope, session)
+}
+
+// claimHeldElsewhere reports whether a code names an unexpired claim that is
+// bound to a session other than session.
+func (s *Store) claimHeldElsewhere(ctx context.Context, scope, session, code string) (bool, error) {
+	if code == "" {
+		return false, nil
+	}
+	var n int
+	err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM review_claims WHERE code=? AND scope=? AND state=? AND expires>? AND session<>'' AND session<>?", code, scope, reviewRedeemed, time.Now().UTC().Unix(), session).Scan(&n)
+	return n > 0, err
 }
 
 // RecordRecallHits counts one wake-up match per record and cue, so noisy
@@ -632,9 +944,24 @@ type ReviewItem struct {
 	Experience     *ExperienceBody `json:"experience"`
 	// Cues are the record's current rules; a recall verdict replaces them.
 	Cues []ExperienceCue `json:"cues,omitempty"`
-	// Matches are the tool calls the record matched so far, from the probe
-	// log, which keeps only its newest rows.
+	// Matches count what the record matched so far, per tool and entrance,
+	// from the probe log, which keeps only its newest rows. They are a
+	// summary: whether a hit was wanted is judged from the sessions.
 	Matches []EntranceStat `json:"matches"`
+	// Sessions are the newest sessions whose calls matched the record, for
+	// the review to read. A hit is wanted or not by what the session was
+	// doing, which only the session tells.
+	Sessions []string `json:"sessions"`
+	// Changes is what the review wrote when it moved the record to shadow:
+	// the check, choice or conclusion the experience claims to change. The
+	// review reads a session for that judgment.
+	Changes string `json:"changes,omitempty"`
+	// HitsWithoutDetail counts the hits of recall_hits that the probe log
+	// cannot show: counted by an earlier program, which logged no row for a
+	// shadow hit that shared a call with an admitted record, or gone with the
+	// oldest rows of the log. They carry no tool and no session, so a review
+	// cannot read them.
+	HitsWithoutDetail int `json:"hits_without_detail"`
 }
 
 // reviewLive keeps the records of a claim that can still be reviewed, in the
@@ -721,6 +1048,58 @@ func reviewItemMatches(ctx context.Context, q dbQuerier, scope, id string) ([]En
 	return out, rows.Err()
 }
 
+// reviewHitSessions bounds the sessions a review is offered for one record.
+// Whole sessions are read, so the newest are enough when they agree.
+const reviewHitSessions = 5
+
+// reviewItemSessions lists the newest sessions whose calls matched a record,
+// newest first. A row without a session, a replay for doctor, is left out:
+// there is nothing for a review to read.
+func reviewItemSessions(ctx context.Context, q dbQuerier, scope, id string) ([]string, error) {
+	out := []string{}
+	rows, err := q.QueryContext(ctx, `SELECT h.session FROM hook_runs h, json_each(CASE WHEN json_valid(h.detail) THEN json_extract(h.detail,'$.candidate_ids') ELSE '[]' END) m
+  WHERE h.result='experience_probe' AND h.scope=? AND h.session<>'' AND CASE WHEN json_valid(m.value) THEN json_extract(m.value,'$.id') ELSE m.value END=?
+  GROUP BY h.session ORDER BY max(h.id) DESC LIMIT ?`, scope, id, reviewHitSessions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var session string
+		if err = rows.Scan(&session); err != nil {
+			return nil, err
+		}
+		out = append(out, session)
+	}
+	return out, rows.Err()
+}
+
+// reviewItemLoggedCalls counts the logged calls that matched a record, the
+// hits whose tool and session the probe log still shows.
+func reviewItemLoggedCalls(ctx context.Context, q dbQuerier, scope, id string) (int, error) {
+	var n int
+	err := q.QueryRowContext(ctx, `SELECT count(DISTINCT h.id) FROM hook_runs h, json_each(CASE WHEN json_valid(h.detail) THEN json_extract(h.detail,'$.candidate_ids') ELSE '[]' END) m
+  WHERE h.result='experience_probe' AND h.scope=? AND CASE WHEN json_valid(m.value) THEN json_extract(m.value,'$.id') ELSE m.value END=?`, scope, id).Scan(&n)
+	return n, err
+}
+
+// reviewItemChanges is what the review wrote when it moved a record to
+// shadow. A revision keeps the root, so the decision is found by it.
+func reviewItemChanges(ctx context.Context, q dbQuerier, root string) (string, error) {
+	var raw string
+	err := q.QueryRowContext(ctx, "SELECT decision_json FROM review_decisions WHERE verdict=? AND recall_state=? AND entry_id IN (SELECT id FROM entries WHERE root_id=?) ORDER BY id DESC LIMIT 1", ReviewRecall, RecallShadow, root).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var d struct {
+		Changes string `json:"changes"`
+	}
+	return d.Changes, json.Unmarshal([]byte(raw), &d)
+}
+
 type ReviewBatch struct {
 	Code       string       `json:"code"`
 	Scope      string       `json:"scope"`
@@ -739,9 +1118,10 @@ const ReviewProcedure = `对这一批里的每条记录按顺序做，全部做�
 3. 结论从代码推得出来吗？不看记录，只读代码，试着得出同样的结论。限时做；没找到依据就判 unverified，不算通过也不算淘汰。
 4. 它会改变动作吗？写清下次知道的模型会改变哪个检查、选择或结论。写不出来就判 silent。
 5. 只对判 recall 的记录设计召回规则：真实场景里该提醒的那次工具调用做 hit，同一个工具上相似但不该提醒的一次做 miss。找不到精准入口词就判 silent，不要硬凑宽词。
-6. recall_status 为 shadow（影子）的记录只在记命中、不打断：看 matches 里它命中过哪些调用。命中都落在该提醒的调用上，才再判 recall 让它转正；还没有命中，或命中在不该提醒的调用上，就判 unverified 等下一次，或者改规则后判 recall。
+6. recall_status 为 shadow（影子）的记录只在记命中、不打断，这一次判的是它的命中落在该提醒的调用上没有。先别看 matches：它是按工具和入口词的汇总，顺着入口词去看，看到的只是规则自己的说法。先盲读会话。这条记录的 sessions 是它命中过的会话，从最新的读起，至少读三个，结论不一致再往下读；用宿主的读会话工具通读，回答三个问题：changes 说这条经验会改变哪个判断；这个判断在这个会话里出现没有；出现时模型是怎么判的。判断没出现，或出现了模型也判对了、用户没有纠正，这个会话不需要提醒。出现了、模型判错了或被用户纠正了，才需要。把每个会话的结论写下来，再看 matches 核对次数和工具。读过的会话都需要提醒，才判 recall 让它转正；有不需要的，是规则找到的话题不是需要，改规则后判 recall，或判 unverified。sessions 为空而 hits_without_detail 为 0，是还没有命中；hits_without_detail 大于 0 的命中是旧版本记下却没留明细的，或已随日志轮出，读不到。这两种都判 unverified，等新的命中；宿主没有读会话的工具、会话已删或读不完，也判 unverified，并写明缺什么。
 宁漏勿扰。不调用 memory_experience_record 或 memory_reference_record，不改代码，不写文件。读代码用读文件工具，读某几行用它的 offset 和 limit。命令只用单条只读命令：wc、sha256sum、grep、rg、cat、head、tail。awk、python、管道、重定向、变量、cd 都会被直接拒绝，复审不等用户批准，所以不要用；确实只有它们才能核实的，判 unverified 并写明缺什么。
-本批交回后再调用一次 memory_cleanup(action="review_claim") 领下一批，直到 complete 为 true；提前结束时调用 memory_cleanup(action="review_release")。`
+本批交回后再调用一次 memory_cleanup(action="review_claim") 领下一批，直到 complete 为 true；提前结束时调用 memory_cleanup(action="review_release")。
+领取码和批次只以 review_claim 的返回为准；review_submit 被拒绝时按它给出的原因处理，不换码重试。`
 
 // ClaimReviewBatch returns the records of a claim. Once every record of the
 // current batch has a decision, the claim takes the next batch from the queue,
@@ -777,11 +1157,15 @@ func (s *Store) ClaimReviewBatch(ctx context.Context, scope, code string) (Revie
 	defer tx.Rollback()
 	now := time.Now().UTC()
 	// The tool call carries no session: redeem without binding. This renews
-	// the lease and re-issues a claim that ran out or was released.
-	if ok, er := redeemReviewCode(ctx, tx, "", scope, "", code, now); er != nil {
+	// the lease and re-issues a claim that ran out or was released, with the
+	// batch its window was working on.
+	if ok, refusal, er := redeemReviewCode(ctx, tx, "", scope, "", code, now); er != nil {
 		return out, er
 	} else if !ok {
-		return out, errors.New("review code is unknown, held by another review window, names a project other than this one, or nothing is waiting; a session start issues a new code when records are waiting")
+		if refusal == "" {
+			refusal = "the code was not redeemed"
+		}
+		return out, errors.New(refusal)
 	}
 	out.LeaseUntil = now.Add(reviewLease).Format(time.RFC3339)
 	var encoded string
@@ -858,6 +1242,21 @@ func (s *Store) ClaimReviewBatch(ctx context.Context, scope, code string) (Revie
 		item.Cues = entryCues(e)
 		if item.Matches, er = reviewItemMatches(ctx, tx, scope, e.ID); er != nil {
 			return out, er
+		}
+		if item.Sessions, er = reviewItemSessions(ctx, tx, scope, e.ID); er != nil {
+			return out, er
+		}
+		if item.Changes, er = reviewItemChanges(ctx, tx, e.RootID); er != nil {
+			return out, er
+		}
+		logged, er := reviewItemLoggedCalls(ctx, tx, scope, e.ID)
+		if er != nil {
+			return out, er
+		}
+		// A row can show one record twice, once per cue, so calls are counted,
+		// not rows; the counter never counts a call twice for one record.
+		if item.HitsWithoutDetail = e.RecallHits - logged; item.HitsWithoutDetail < 0 {
+			item.HitsWithoutDetail = 0
 		}
 		out.Items = append(out.Items, item)
 	}
@@ -992,6 +1391,13 @@ func (v *recordValidation) reviewErr() error {
 //     cue and not fire on the miss, and the record moves pending -> shadow,
 //     or shadow -> approved. A legacy record that already interrupts goes
 //     straight to approved: its hits are known.
+//
+// A submission that arrives after the claim's lease ran out is still stored
+// when no other review is under way: a window may have waited for an approval
+// or for its model, and the records went back to the queue to nobody. The
+// claim is taken up again under its code and the notice says so. A record
+// another review decided since is left to that review and named in the
+// rejection.
 func (s *Store) SubmitReview(ctx context.Context, scope, code string, decisions []ReviewDecision) (ReviewSubmitResult, error) {
 	out := ReviewSubmitResult{Code: code, Scope: scope, Outcomes: []ReviewOutcome{}}
 	if len(decisions) == 0 || len(decisions) > reviewBatchSize {
@@ -1015,13 +1421,37 @@ func (s *Store) SubmitReview(ctx context.Context, scope, code string, decisions 
 	if err = expireReviewClaims(ctx, tx, now.Unix()); err != nil {
 		return out, err
 	}
-	var encoded string
-	err = tx.QueryRowContext(ctx, "SELECT entry_ids FROM review_claims WHERE code=? AND scope=? AND state IN ('issued','redeemed') AND expires>?", code, scope, now.Unix()).Scan(&encoded)
+	var encoded, state string
+	var leaseEnd int64
+	err = tx.QueryRowContext(ctx, "SELECT entry_ids,state,expires FROM review_claims WHERE code=? AND scope=?", code, scope).Scan(&encoded, &state, &leaseEnd)
 	if errors.Is(err, sql.ErrNoRows) {
-		return out, errors.New("review code is unknown, expired, released or belongs to another project")
+		return out, errors.New(unknownReviewCode(ctx, tx, scope, code))
 	}
 	if err != nil {
 		return out, err
+	}
+	late := ""
+	conflicts := map[string]string{}
+	if state != reviewIssued && state != reviewRedeemed {
+		// The lease ran out, or the window released the claim, and the records
+		// went back to the queue. When no other review took them the work is
+		// still worth what it says: the claim is taken up again under its code.
+		if holding, er := reviewUnderWay(ctx, tx, scope, code); er != nil {
+			return out, er
+		} else if holding {
+			return out, errors.New(claimEnded(state, leaseEnd) + " and another review window holds the project's queue; these records were returned to the queue, do not submit for this code again")
+		}
+		if err = releaseUntakenClaims(ctx, tx, scope, code); err != nil {
+			return out, err
+		}
+		if conflicts, err = decisionsElsewhere(ctx, tx, scope, code, encoded, time.Unix(leaseEnd, 0)); err != nil {
+			return out, err
+		}
+		if _, err = tx.ExecContext(ctx, "UPDATE review_claims SET state=? WHERE code=?", reviewRedeemed, code); err != nil {
+			return out, err
+		}
+		ended := claimEnded(state, leaseEnd)
+		late = strings.ToUpper(ended[:1]) + ended[1:] + " and no other review took these records, so the submission was accepted. "
 	}
 	var ids []string
 	if err = json.Unmarshal([]byte(encoded), &ids); err != nil {
@@ -1052,6 +1482,10 @@ func (s *Store) SubmitReview(ctx context.Context, scope, code string, decisions 
 			continue
 		}
 		seen[in.EntryID] = true
+		if other := conflicts[in.EntryID]; other != "" {
+			issues.add(at+".entry_id", fmt.Sprintf("names %s, which another review (code %s) decided after this code's claim ended; leave it out", in.EntryID, other))
+			continue
+		}
 		raw, _ := json.Marshal(in)
 		if in.Verdict == ReviewUnverified {
 			changes = append(changes, change{verdict: ReviewUnverified, entry: Entry{ID: in.EntryID}, encoded: string(raw)})
@@ -1149,8 +1583,31 @@ func (s *Store) SubmitReview(ctx context.Context, scope, code string, decisions 
 	if out.Remaining, err = reviewQueueSize(ctx, tx, scope, now.Unix()); err != nil {
 		return out, err
 	}
-	out.Notice = "Decisions are stored. Call review_claim again for the next batch, or review_release when done."
+	out.Notice = late + "Decisions are stored. Call review_claim again for the next batch, or review_release when done."
 	return out, tx.Commit()
+}
+
+// decisionsElsewhere lists, for the records of a claim, the other claims that
+// decided one of them since a moment: a late submission for such a record
+// would overwrite that review.
+func decisionsElsewhere(ctx context.Context, q reviewQuerier, scope, code, encoded string, since time.Time) (map[string]string, error) {
+	rows, err := q.QueryContext(ctx, "SELECT entry_id,claim_code,created_at FROM review_decisions WHERE scope=? AND claim_code<>? AND entry_id IN (SELECT value FROM json_each(?))", scope, code, encoded)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var id, claim, at string
+		if err = rows.Scan(&id, &claim, &at); err != nil {
+			return nil, err
+		}
+		if t, er := time.Parse(time.RFC3339Nano, at); er != nil || t.Before(since) {
+			continue
+		}
+		out[id] = claim
+	}
+	return out, rows.Err()
 }
 
 // RecallStats is what a review reads to judge a shadow record and what an

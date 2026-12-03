@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -541,5 +542,581 @@ func TestReviewWindowActivityHoldsTheLease(t *testing.T) {
 	setLease(-1)
 	if bound, err := s.ReviewSessionBound(ctx, "zcode", "project:demo", "window"); err != nil || bound || leaseLeft() != -1 {
 		t.Fatal("an idle window came back with the lease", bound, err)
+	}
+}
+
+// expireClaim moves a claim's lease into the past, as a window that did
+// nothing for reviewLease leaves it.
+func expireClaim(t *testing.T, s *Store, code string) {
+	t.Helper()
+	if _, err := s.db.Exec("UPDATE review_claims SET expires=? WHERE code=?", time.Now().Add(-time.Second).Unix(), code); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func claimState(t *testing.T, s *Store, code string) string {
+	t.Helper()
+	var state string
+	if err := s.db.QueryRow("SELECT state FROM review_claims WHERE code=?", code).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func decidedBy(t *testing.T, s *Store, entry, code string) int {
+	t.Helper()
+	var n int
+	if err := s.db.QueryRow("SELECT count(*) FROM review_decisions WHERE entry_id=? AND claim_code=?", entry, code).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func itemIDs(batch ReviewBatch) []string {
+	ids := []string{}
+	for _, item := range batch.Items {
+		ids = append(ids, item.ID)
+	}
+	return ids
+}
+
+// silent keeps every record of a batch readable without interrupting, which
+// takes the records out of the queue for the next code as well.
+func silent(batch ReviewBatch) []ReviewDecision {
+	out := []ReviewDecision{}
+	for _, item := range batch.Items {
+		out = append(out, ReviewDecision{EntryID: item.ID, Verdict: ReviewSilent, Changes: "Readable from the code in a minute."})
+	}
+	return out
+}
+
+// A review window is bound by its opening message, not only by the permission
+// event: a host mode that approves a review window's calls without asking
+// never emits that event, and there the lease could not see the window's
+// work. The tool call that follows keeps the binding, and a second window
+// does not take the claim.
+func TestReviewOpeningBindsTheWindowWithoutAPermissionEvent(t *testing.T) {
+	s, project, _ := experienceFixture(t)
+	pendingForReview(t, s, project, "0", reviewFacts[0])
+	claim, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || claim.Code == "" {
+		t.Fatal(claim.Code, err)
+	}
+	if bound, refusal, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "window", "帮我重构这个模块"); err != nil || bound || refusal != "" {
+		t.Fatal("a message that is not a review opening bound a session", bound, refusal, err)
+	}
+	if bound, _, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "window", fmt.Sprintf(ReviewOpening, claim.Code)); err != nil || !bound {
+		t.Fatal("the opening did not bind the window", bound, err)
+	}
+	if held, _ := s.ReviewSessionBound(ctx, "zcode", "project:demo", "window"); !held {
+		t.Fatal("the bound session is not a review window")
+	}
+	if bound, _, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "second", fmt.Sprintf(ReviewOpening, claim.Code)); err != nil || bound {
+		t.Fatal("a second window took a held claim", bound, err)
+	}
+	batch, err := s.ClaimReviewBatch(ctx, "project:demo", claim.Code)
+	if err != nil || len(batch.Items) != 1 {
+		t.Fatal("the bound window did not get the batch", batch.Items, err)
+	}
+	if held, _ := s.ReviewSessionBound(ctx, "zcode", "project:demo", "window"); !held {
+		t.Fatal("the tool call unbound the window")
+	}
+	if _, err = s.SubmitReview(ctx, "project:demo", claim.Code, unverified(batch)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An opening that names no code asks for the review on demand, and the window
+// that submits it is the one bound: to a claim a session start issued and
+// nobody used, or to a new one. Another window's review, or an empty queue,
+// opens nothing.
+func TestReviewOpeningWithoutACodeOpensTheReviewForThatWindow(t *testing.T) {
+	s, project, _ := experienceFixture(t)
+	id := pendingForReview(t, s, project, "0", reviewFacts[0]).ID
+	if bound, refusal, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "window", ReviewDemandOpening); err != nil || !bound {
+		t.Fatal("the opening without a code bound nothing", bound, refusal, err)
+	}
+	batch, err := s.ClaimReviewBatch(ctx, "project:demo", "")
+	if err != nil || batch.Code == "" || strings.Join(itemIDs(batch), ",") != id {
+		t.Fatal("the window did not get the waiting record", batch.Code, batch.Items, err)
+	}
+	if held, _ := s.ReviewSessionBound(ctx, "zcode", "project:demo", "window"); !held {
+		t.Fatal("the window that asked on demand is not bound")
+	}
+	if bound, refusal, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "second", ReviewDemandOpening); err != nil || bound || !strings.Contains(refusal, "another review window") {
+		t.Fatal("a second window was bound while one is reviewing", bound, refusal, err)
+	}
+	// A reminder nobody used is the window's claim when it opens on demand.
+	if err = s.ReleaseReviewClaim(ctx, "project:demo", batch.Code); err != nil {
+		t.Fatal(err)
+	}
+	issued, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || issued.Code == "" {
+		t.Fatal(issued.Code, err)
+	}
+	if bound, _, er := s.BindReviewWindow(ctx, "zcode", "project:demo", "third", ReviewDemandOpening); er != nil || !bound {
+		t.Fatal("the opening did not take the claim nobody used", bound, er)
+	}
+	active, err := s.ActiveReviewClaim(ctx, "project:demo")
+	if err != nil || active == nil || active.Code != issued.Code {
+		t.Fatal("the window was not bound to the issued claim", active, err)
+	}
+	// Nothing waiting: an opening on demand opens nothing.
+	if _, err = s.SubmitReview(ctx, "project:demo", issued.Code, []ReviewDecision{{EntryID: id, Verdict: ReviewSilent, Changes: "Readable from the code in a minute."}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReleaseReviewClaim(ctx, "project:demo", issued.Code); err != nil {
+		t.Fatal(err)
+	}
+	if bound, refusal, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "fourth", ReviewDemandOpening); err != nil || bound || !strings.Contains(refusal, "nothing is waiting") {
+		t.Fatal("a review was opened with nothing to do", bound, refusal, err)
+	}
+}
+
+// lateFacts are twelve records that share no wording, so the write comparison
+// keeps them twelve.
+var lateFacts = []string{
+	"结算编码由各环境的线下系统分别配置，代码里没有默认值。",
+	"退款审核在每天十八点之后冻结，次日九点恢复。",
+	"工单关闭之后不允许再次发起退款，只能新建工单。",
+	"库存扣减走异步消息，超时未回执不回滚。",
+	"发票红冲必须关联原蓝票，否则财务拒绝入账。",
+	"灰度开关按门店维度下发，不按用户维度。",
+	"对账文件在次日凌晨生成，节假日顺延。",
+	"优惠券退回后保留原有效期。",
+	"会员等级每月一日重算。",
+	"运费按收货仓库计算。",
+	"预售订单不参与满减。",
+	"跨境订单需要身份证号。",
+}
+
+// A window may wait longer than the lease, for an approval or for its model.
+// Its records went back to the queue; when no other review took them, the
+// submission is still stored and the claim is taken up again under its code.
+// A claim a session start issued and nobody took does not count as taken. A
+// review another window is doing does, and so does a record it decided.
+func TestLateSubmissionIsAcceptedWhenNoOtherReviewTookTheBatch(t *testing.T) {
+	s, project, _ := experienceFixture(t)
+	ids := []string{}
+	for i, fact := range lateFacts {
+		ids = append(ids, pendingForReview(t, s, project, fmt.Sprint(i), fact).ID)
+	}
+	if len(ids) != len(lateFacts) {
+		t.Fatal("the fixture did not write twelve records", len(ids))
+	}
+	claim, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || claim.Code == "" {
+		t.Fatal(claim.Code, err)
+	}
+	if bound, _, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "window", fmt.Sprintf(ReviewOpening, claim.Code)); err != nil || !bound {
+		t.Fatal("the window was not bound", bound, err)
+	}
+	batch, err := s.ClaimReviewBatch(ctx, "project:demo", claim.Code)
+	if err != nil || strings.Join(itemIDs(batch), ",") != strings.Join(ids[:5], ",") {
+		t.Fatal("first batch", itemIDs(batch), err)
+	}
+	// The lease ran out while the window worked. Nobody else came: stored.
+	expireClaim(t, s, claim.Code)
+	result, err := s.SubmitReview(ctx, "project:demo", claim.Code, silent(batch))
+	if err != nil || len(result.Outcomes) != 5 || !strings.Contains(result.Notice, "ran out") || !strings.Contains(result.Notice, "accepted") {
+		t.Fatal("a late submission was not accepted on a free queue", result, err)
+	}
+	if active, err := s.ActiveReviewClaim(ctx, "project:demo"); err != nil || active == nil || active.Code != claim.Code {
+		t.Fatal("the claim was not taken up again", active, err)
+	}
+	next, err := s.ClaimReviewBatch(ctx, "project:demo", claim.Code)
+	if err != nil || strings.Join(itemIDs(next), ",") != strings.Join(ids[5:10], ",") || next.Round != 2 {
+		t.Fatal("the review did not go on", itemIDs(next), next.Round, err)
+	}
+	// A session start came meanwhile and leased the records for a reminder
+	// nobody used. That claim gives way.
+	expireClaim(t, s, claim.Code)
+	reminder, waiting, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || reminder.Code == "" || waiting == 0 {
+		t.Fatal("the session start did not lease the free queue", reminder.Code, waiting, err)
+	}
+	if _, err = s.SubmitReview(ctx, "project:demo", claim.Code, silent(next)); err != nil {
+		t.Fatal("an unused reminder blocked a late submission", err)
+	}
+	if state := claimState(t, s, reminder.Code); state != reviewReleased {
+		t.Fatal("the unused reminder still holds records", state)
+	}
+	// Another window is reviewing: its review stands, the late one is refused.
+	last, err := s.ClaimReviewBatch(ctx, "project:demo", claim.Code)
+	if err != nil || strings.Join(itemIDs(last), ",") != strings.Join(ids[10:], ",") {
+		t.Fatal("last batch", itemIDs(last), err)
+	}
+	expireClaim(t, s, claim.Code)
+	other, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || other.Code == "" {
+		t.Fatal(other.Code, err)
+	}
+	if bound, _, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "other", fmt.Sprintf(ReviewOpening, other.Code)); err != nil || !bound {
+		t.Fatal("the other window was not bound", bound, err)
+	}
+	if _, err = s.SubmitReview(ctx, "project:demo", claim.Code, unverified(last)); err == nil || !strings.Contains(err.Error(), "another review window holds") {
+		t.Fatal("a late submission was not refused while another window reviews", err)
+	}
+	// The other window decided one record and stopped. That record is its
+	// verdict's; the rest is still accepted, once the submission leaves it out.
+	otherBatch, err := s.ClaimReviewBatch(ctx, "project:demo", other.Code)
+	if err != nil || strings.Join(itemIDs(otherBatch), ",") != strings.Join(ids[10:], ",") {
+		t.Fatal("the other window did not get the free records", itemIDs(otherBatch), err)
+	}
+	if _, err = s.SubmitReview(ctx, "project:demo", other.Code, unverified(otherBatch)[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReleaseReviewClaim(ctx, "project:demo", other.Code); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.SubmitReview(ctx, "project:demo", claim.Code, unverified(last))
+	if err == nil || !strings.Contains(err.Error(), "another review") || !strings.Contains(err.Error(), ids[10]) {
+		t.Fatal("a record another review decided was not named", err)
+	}
+	if n := decidedBy(t, s, ids[11], claim.Code); n != 0 {
+		t.Fatal("a rejected late submission stored a decision", n)
+	}
+	result, err = s.SubmitReview(ctx, "project:demo", claim.Code, unverified(last)[1:])
+	if err != nil || len(result.Outcomes) != 1 {
+		t.Fatal("the rest of the late submission was not accepted", result, err)
+	}
+	if n := decidedBy(t, s, ids[10], other.Code); n != 1 {
+		t.Fatal("the other review's verdict was not kept", n)
+	}
+}
+
+// A code claimed again after its lease ran out resumes the batch its window
+// was working on, and the window stays bound. A claim a session start issued
+// and nobody took gives way; a review another window is doing does not.
+func TestReclaimAfterTheLeaseKeepsTheBatchInProgress(t *testing.T) {
+	s, project, _ := experienceFixture(t)
+	ids := []string{}
+	for i, fact := range reviewFacts {
+		ids = append(ids, pendingForReview(t, s, project, fmt.Sprint(i), fact).ID)
+	}
+	claim, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || claim.Code == "" {
+		t.Fatal(claim.Code, err)
+	}
+	if bound, _, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "window", fmt.Sprintf(ReviewOpening, claim.Code)); err != nil || !bound {
+		t.Fatal("the window was not bound", bound, err)
+	}
+	if first, err := s.ClaimReviewBatch(ctx, "project:demo", claim.Code); err != nil || strings.Join(itemIDs(first), ",") != strings.Join(ids[:5], ",") {
+		t.Fatal("first batch", itemIDs(first), err)
+	}
+	expireClaim(t, s, claim.Code)
+	again, err := s.ClaimReviewBatch(ctx, "project:demo", claim.Code)
+	if err != nil || strings.Join(itemIDs(again), ",") != strings.Join(ids[:5], ",") || again.Round != 1 {
+		t.Fatal("the batch in progress was not resumed", itemIDs(again), again.Round, err)
+	}
+	if held, _ := s.ReviewSessionBound(ctx, "zcode", "project:demo", "window"); !held {
+		t.Fatal("the window lost its claim across the resume")
+	}
+	// A reminder nobody used gives way.
+	expireClaim(t, s, claim.Code)
+	reminder, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || reminder.Code == "" {
+		t.Fatal(reminder.Code, err)
+	}
+	if _, err = s.ClaimReviewBatch(ctx, "project:demo", claim.Code); err != nil {
+		t.Fatal("an unused reminder blocked the resume", err)
+	}
+	if state := claimState(t, s, reminder.Code); state != reviewReleased {
+		t.Fatal("the unused reminder still holds records", state)
+	}
+	// A review another window is doing does not.
+	expireClaim(t, s, claim.Code)
+	other, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || other.Code == "" {
+		t.Fatal(other.Code, err)
+	}
+	if bound, _, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "other", fmt.Sprintf(ReviewOpening, other.Code)); err != nil || !bound {
+		t.Fatal("the other window was not bound", bound, err)
+	}
+	if _, err = s.ClaimReviewBatch(ctx, "project:demo", claim.Code); err == nil || !strings.Contains(err.Error(), "another review window holds") {
+		t.Fatal("an old code replaced a review another window is doing", err)
+	}
+}
+
+// A code with nothing left to review is not issued again, and leaves the
+// claim a session start issued alone.
+func TestAnExhaustedCodeTouchesNoOtherClaim(t *testing.T) {
+	s, project, _ := experienceFixture(t)
+	pendingForReview(t, s, project, "0", reviewFacts[0])
+	claim, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || claim.Code == "" {
+		t.Fatal(claim.Code, err)
+	}
+	batch, err := s.ClaimReviewBatch(ctx, "project:demo", claim.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.SubmitReview(ctx, "project:demo", claim.Code, unverified(batch)); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ReleaseReviewClaim(ctx, "project:demo", claim.Code); err != nil {
+		t.Fatal(err)
+	}
+	// The record was deferred and waits again; a session start leases it.
+	reminder, waiting, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || reminder.Code == "" || waiting != 1 {
+		t.Fatal("the deferred record was not offered again", reminder.Code, waiting, err)
+	}
+	if _, err = s.ClaimReviewBatch(ctx, "project:demo", claim.Code); err == nil || !strings.Contains(err.Error(), "nothing is left") || !strings.Contains(err.Error(), "was released") {
+		t.Fatal("an exhausted code was issued again", err)
+	}
+	if state := claimState(t, s, reminder.Code); state != reviewIssued {
+		t.Fatal("the exhausted code moved another claim", state)
+	}
+}
+
+// A refusal names its cause: a code this project did not issue, also when it
+// was retyped short or in the wrong case, and a claim another window holds.
+func TestReviewRefusalsNameTheCause(t *testing.T) {
+	s, project, _ := experienceFixture(t)
+	pendingForReview(t, s, project, "0", reviewFacts[0])
+	if _, err := s.ClaimReviewBatch(ctx, "project:demo", strings.Repeat("a", 32)); err == nil || !strings.Contains(err.Error(), "is not one this project issued") {
+		t.Fatal("an unknown code was not named", err)
+	}
+	if _, err := s.ClaimReviewBatch(ctx, "project:demo", strings.Repeat("a", 31)); err == nil || !strings.Contains(err.Error(), "31 characters") {
+		t.Fatal("a code retyped short was not named", err)
+	}
+	upper := strings.ToUpper(strings.Repeat("ab", 16))
+	if _, err := s.SubmitReview(ctx, "project:demo", upper, []ReviewDecision{{EntryID: "any", Verdict: ReviewUnverified}}); err == nil || !strings.Contains(err.Error(), "0-9 and a-f") {
+		t.Fatal("an uppercase code was not named", err)
+	}
+	claim, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || claim.Code == "" {
+		t.Fatal(claim.Code, err)
+	}
+	if bound, _, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "window", fmt.Sprintf(ReviewOpening, claim.Code)); err != nil || !bound {
+		t.Fatal("the window was not bound", bound, err)
+	}
+	if bound, refusal, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "second", fmt.Sprintf(ReviewOpening, claim.Code)); err != nil || bound || !strings.Contains(refusal, "held by another review window until") {
+		t.Fatal("a held claim was not named", bound, refusal, err)
+	}
+}
+
+// Every code the service issues has 32 digits, so a 31-digit code is a copy
+// that lost one. The refusal says that of the code sent, and when one claim
+// of the project is one character from what was sent it names that claim on
+// every review action. A review window once read the old refusal as a
+// 31-digit claim of the service, called the review deadlocked and told the
+// user to wait for the lease to run out.
+func TestRefusalNamesTheClaimARetypedCodeIsOneCharacterFrom(t *testing.T) {
+	s, project, _ := experienceFixture(t)
+	pendingForReview(t, s, project, "0", reviewFacts[0])
+	claim, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || len(claim.Code) != 32 {
+		t.Fatal(claim.Code, err)
+	}
+	flip := func(digit byte) string {
+		if digit == '0' {
+			return "1"
+		}
+		return "0"
+	}
+	dropped := claim.Code[:11] + claim.Code[12:]
+	replaced := claim.Code[:5] + flip(claim.Code[5]) + claim.Code[6:]
+	inserted := claim.Code + "0"
+	two := flip(claim.Code[0]) + flip(claim.Code[1]) + claim.Code[2:]
+	named := "one character: " + claim.Code + ". Copy that code exactly"
+	actions := map[string]func(string) error{
+		"review_claim": func(code string) error { _, err := s.ClaimReviewBatch(ctx, "project:demo", code); return err },
+		"review_submit": func(code string) error {
+			_, err := s.SubmitReview(ctx, "project:demo", code, []ReviewDecision{{EntryID: "any", Verdict: ReviewUnverified}})
+			return err
+		},
+		"review_release": func(code string) error { return s.ReleaseReviewClaim(ctx, "project:demo", code) },
+	}
+	for action, call := range actions {
+		for shape, code := range map[string]string{"dropped": dropped, "replaced": replaced, "inserted": inserted} {
+			err := call(code)
+			if err == nil || !strings.Contains(err.Error(), "is not one this project issued") || !strings.Contains(err.Error(), named) {
+				t.Fatalf("%s: a digit %s did not name the claim: %v", action, shape, err)
+			}
+		}
+		if err := call(two); err == nil || strings.Contains(err.Error(), "one character") {
+			t.Fatalf("%s: a code two characters from the claim was matched to it: %v", action, err)
+		}
+	}
+	if err := actions["review_claim"](dropped); err == nil || !strings.Contains(err.Error(), "the code sent has 31 characters, so a digit is missing") {
+		t.Fatal("the short code sent was not named as such", err)
+	}
+	if near, err := nearReviewCode(ctx, s.db, "project:other", dropped); err != nil || near != "" {
+		t.Fatal("another project was shown the claim", near, err)
+	}
+	for _, pair := range [][2]string{{"abc", "abxc"}, {"abxc", "abc"}, {"abc", "abd"}, {"a", ""}, {"", "a"}, {"abc", "ab"}} {
+		if !oneCharacterApart(pair[0], pair[1]) || !oneCharacterApart(pair[1], pair[0]) {
+			t.Fatal("not one character apart:", pair)
+		}
+	}
+	for _, pair := range [][2]string{{"abc", "abc"}, {"abc", "xyz"}, {"abc", "abxy"}, {"abc", "abxd"}, {"", ""}} {
+		if oneCharacterApart(pair[0], pair[1]) {
+			t.Fatal("called one character apart:", pair)
+		}
+	}
+	// The refusals moved nothing: the right code still claims the batch.
+	if batch, err := s.ClaimReviewBatch(ctx, "project:demo", claim.Code); err != nil || batch.Code != claim.Code {
+		t.Fatal("the claim did not survive the refusals", batch.Code, err)
+	}
+}
+
+// A window whose lease ran out may still hand in its work: the permission
+// check approves its review actions and its reads, and the tool says whether
+// the submission was accepted. Nothing outside the review is approved, and a
+// claim another window holds is never handed out on the service's word.
+func TestReviewPermissionKeepsTheWindowAfterItsLeaseRanOut(t *testing.T) {
+	s, project, _ := experienceFixture(t)
+	pendingForReview(t, s, project, "0", reviewFacts[0])
+	pendingForReview(t, s, project, "1", reviewFacts[1])
+	claim, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || claim.Code == "" {
+		t.Fatal(claim.Code, err)
+	}
+	if bound, _, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "window", fmt.Sprintf(ReviewOpening, claim.Code)); err != nil || !bound {
+		t.Fatal("the window was not bound", bound, err)
+	}
+	approve := func(tool, memoryTool, session string, input map[string]any) bool {
+		t.Helper()
+		ok, err := s.ReviewPermission(ctx, "zcode", "project:demo", session, tool, memoryTool, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	cleanup := "mcp__decision-memory__memory_cleanup"
+	// A bound window keeps claiming with any code; the tool reports one that is wrong.
+	if !approve(cleanup, "memory_cleanup", "window", map[string]any{"action": "review_claim", "review_code": strings.Repeat("a", 32)}) {
+		t.Fatal("a bound window was stopped from claiming")
+	}
+	expireClaim(t, s, claim.Code)
+	if held, _ := s.ReviewSessionBound(ctx, "zcode", "project:demo", "window"); held {
+		t.Fatal("a window whose lease ran out is still held")
+	}
+	review := []struct {
+		tool, memoryTool string
+		input            map[string]any
+	}{
+		{cleanup, "memory_cleanup", map[string]any{"action": "review_submit", "review_code": claim.Code}},
+		{cleanup, "memory_cleanup", map[string]any{"action": "review_release", "review_code": claim.Code}},
+		{cleanup, "memory_cleanup", map[string]any{"action": "review_stats", "scope": "project:demo"}},
+		{"mcp__decision-memory__memory_search", "memory_search", map[string]any{"scope": "project:demo"}},
+	}
+	for _, call := range review {
+		if !approve(call.tool, call.memoryTool, "window", call.input) {
+			t.Fatal("a window whose lease ran out was stopped from its review work", call.input["action"])
+		}
+	}
+	outside := []struct {
+		tool, memoryTool string
+		input            map[string]any
+	}{
+		{"Bash", "", map[string]any{"command": "ls"}},
+		{"mcp__decision-memory__memory_experience_record", "memory_experience_record", map[string]any{}},
+		{cleanup, "memory_cleanup", map[string]any{"action": "inspect", "scope": "project:demo"}},
+	}
+	for _, call := range outside {
+		if approve(call.tool, call.memoryTool, "window", call.input) {
+			t.Fatal("approved outside the review", call.tool, call.input["action"])
+		}
+		if approve(call.tool, call.memoryTool, "stranger", call.input) {
+			t.Fatal("approved a session that never held a claim", call.tool, call.input["action"])
+		}
+	}
+	if approve(cleanup, "memory_cleanup", "stranger", review[0].input) {
+		t.Fatal("a session that never held a claim was allowed to submit")
+	}
+	// A claim another window holds is not handed out on the service's word.
+	other, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || other.Code == "" {
+		t.Fatal(other.Code, err)
+	}
+	if bound, _, err := s.BindReviewWindow(ctx, "zcode", "project:demo", "other-window", fmt.Sprintf(ReviewOpening, other.Code)); err != nil || !bound {
+		t.Fatal("the other window was not bound", bound, err)
+	}
+	heldCall := map[string]any{"action": "review_claim", "review_code": other.Code}
+	for _, session := range []string{"stranger", "window"} {
+		if approve(cleanup, "memory_cleanup", session, heldCall) {
+			t.Fatal("a held claim was handed out to", session)
+		}
+	}
+	if !approve(cleanup, "memory_cleanup", "other-window", heldCall) {
+		t.Fatal("the window holding the claim was stopped from claiming")
+	}
+}
+
+// A second review is pointed at the sessions a record hit in: the newest
+// first and at most reviewHitSessions, without a replay that has no session
+// or a row of another record. It also gets the judgment the first review
+// wrote when it moved the record to shadow, found by the record's root, and
+// not a later decision that admitted it.
+func TestReviewItemNamesHitSessionsAndTheJudgment(t *testing.T) {
+	s, _, in := deliveryFixture(t)
+	id := s.currentID(t, in)
+	read, err := s.Read(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged := func(session, detail string) {
+		t.Helper()
+		if err := s.HookLog(ctx, "PreToolUse", in.Scope, session, "experience_probe", detail); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hit := `{"tool":"Grep","candidate_ids":[{"id":"` + id + `","cue_id":"remark"}],"outcome":"shadow"}`
+	logged("oldest", hit)
+	logged("", hit)
+	logged("bystander", `{"tool":"Grep","candidate_ids":[{"id":"another-record","cue_id":"x"}],"outcome":"shadow"}`)
+	logged("third", hit)
+	for _, session := range []string{"first", "second", "fifth", "fourth"} {
+		logged(session, hit)
+	}
+	sessions, err := reviewItemSessions(ctx, s.db, in.Scope, id)
+	want := []string{"fourth", "fifth", "second", "first", "third"}
+	if err != nil || strings.Join(sessions, ",") != strings.Join(want, ",") {
+		t.Fatal("hit sessions are not the newest first within the bound", sessions, err)
+	}
+	if sessions, err = reviewItemSessions(ctx, s.db, "project:other", id); err != nil || sessions == nil || len(sessions) != 0 {
+		t.Fatal("a record without hits should give an empty list", sessions, err)
+	}
+	decided := func(verdict string, state int, changes string) {
+		t.Helper()
+		raw, _ := json.Marshal(ReviewDecision{EntryID: id, Verdict: verdict, Changes: changes})
+		if _, err := s.db.Exec("INSERT INTO review_decisions(scope,entry_id,claim_code,verdict,decision_json,recall_state,created_at)VALUES(?,?,?,?,?,?,?)", in.Scope, id, "code", verdict, string(raw), state, "2026-11-01T00:00:00Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decided(ReviewUnverified, RecallPending, "")
+	decided(ReviewRecall, RecallShadow, "先确认环境配置来源。")
+	decided(ReviewRecall, RecallApproved, "放行。")
+	if changes, err := reviewItemChanges(ctx, s.db, read.Entry.RootID); err != nil || changes != "先确认环境配置来源。" {
+		t.Fatal("the judgment that moved the record to shadow was not found", changes, err)
+	}
+	if changes, err := reviewItemChanges(ctx, s.db, "root-without-decisions"); err != nil || changes != "" {
+		t.Fatal("a record no review moved should carry no judgment", changes, err)
+	}
+	// The counter and the log are not the same thing. Hits counted without a
+	// log row are named, so a review does not take an empty list for a record
+	// that never matched; the seven logged calls here are six sessions.
+	if err := s.ForceRecallState(ctx, id, RecallShadow); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("UPDATE entries SET recall_hits=10 WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	claim, _, err := s.IssueReviewClaim(ctx, "codex", in.Scope)
+	if err != nil || claim.Code == "" {
+		t.Fatal("the shadow record was not offered", err)
+	}
+	batch, err := s.ClaimReviewBatch(ctx, in.Scope, claim.Code)
+	if item := batch.Items; err != nil || len(item) != 1 || item[0].ID != id || item[0].HitsWithoutDetail != 3 || len(item[0].Sessions) != reviewHitSessions {
+		t.Fatal("hits without a logged call were not named", item, err)
+	}
+	if _, err = s.db.Exec("UPDATE entries SET recall_hits=2 WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	if batch, err = s.ClaimReviewBatch(ctx, in.Scope, claim.Code); err != nil || batch.Items[0].HitsWithoutDetail != 0 {
+		t.Fatal("more logged calls than counted hits must not give a negative count", batch.Items, err)
 	}
 }

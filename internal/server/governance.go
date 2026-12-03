@@ -35,7 +35,7 @@ type CleanupInput struct {
 	Policy *memory.MaintenanceConfig `json:"policy,omitempty" jsonschema:"configure only: scope, interval, enabled, repeating, and source_id set to the approval_source_id of a confirm with purpose configure."`
 
 	// recall review
-	ReviewCode string                  `json:"review_code,omitempty" jsonschema:"review_claim, review_submit and review_release: the code a session start issued for this project. A claim runs out after fifteen minutes without a review call."`
+	ReviewCode string                  `json:"review_code,omitempty" jsonschema:"review_claim, review_submit and review_release: the code a session start issued for this project, copied exactly as review_claim returns it. A claim follows its review window's activity and runs out after fifteen minutes without it; a submission is still accepted when no other review took the records."`
 	Decisions  []memory.ReviewDecision `json:"decisions,omitempty" jsonschema:"review_submit only: 1-5 decisions, one per record of the claimed batch. Every decision is checked before anything is stored."`
 }
 
@@ -60,8 +60,8 @@ const cleanupDescription = "Maintain the library reversibly. A change is applied
 	"recheck_sources previews a recheck of one record's evidence. " +
 	"Installation permission is not approval, and no semantic correctness is certified. " +
 	"Recall review is the host's own work and needs no approval: a new experience interrupts nobody until a review admits it. " +
-	"review_claim takes review_code and returns the leased batch with its procedure; call it again for the next batch until complete. " +
-	"review_submit returns 1-5 decisions for the batch: recall needs evidence, non_derivable, changes and cues with a hit and a miss sample, which are replayed against the project's tool rules; silent keeps the record readable without interrupting; unverified defers it. " +
+	"review_claim takes review_code and returns the leased batch with its procedure; call it again for the next batch until complete. Work from the code and batch it returns, never from a code quoted elsewhere. " +
+	"review_submit returns 1-5 decisions for the batch: recall needs evidence, non_derivable, changes and cues with a hit and a miss sample, which are replayed against the project's tool rules; silent keeps the record readable without interrupting; unverified defers it. A submission that arrives after the claim's lease ran out is still accepted when no other review took the records. " +
 	"Only records a cleanup has not archived or superseded are queued. " +
 	"review_stats shows how often each record matched, blocked or went silent; archived and superseded records are counted apart as inactive. " +
 	"review_release ends the claim early."

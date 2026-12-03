@@ -500,6 +500,8 @@ def review(report, rig):
     items = batch.get("batch", {}).get("items", []) if isinstance(batch, dict) else []
     report.check("review_claim returns the waiting record and the procedure to follow",
                  ok and [item["id"] for item in items] == [saved["id"]] and bool(batch["batch"].get("procedure")) and not batch["batch"].get("complete"), batch)
+    report.check("a record that has not matched yet carries no session to read",
+                 ok and items[0].get("sessions") == [] and not items[0].get("changes"), items)
     answer = {"entry_id": saved["id"], "verdict": "recall",
               "evidence": [{"reference": "ev1", "supports": "where the acceptance parameters come from"}],
               "non_derivable": "The configuration service is outside this repository.",
@@ -551,6 +553,9 @@ def review(report, rig):
     report.check("the second review sees what the record matched",
                  ok and [item["id"] for item in items] == [saved["id"]] and items[0].get("recall_status") == "shadow"
                  and any(m.get("outcome") == "shadow" for m in items[0].get("matches", [])), items)
+    report.check("the second review is given the session the shadow hit happened in and the judgment of the first review",
+                 ok and items[0].get("sessions") == ["review-worker-2"] and items[0].get("changes") == answer["changes"]
+                 and items[0].get("hits_without_detail") == 0, items)
     ok, out = submit(second, [cue])
     report.check("a second recall verdict admits the record",
                  ok and out.get("review", {}).get("outcomes", [{}])[0].get("recall_status") == "approved", out)

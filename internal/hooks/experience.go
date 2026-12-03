@@ -115,6 +115,9 @@ func (r Runtime) experience(ctx context.Context, e Event, scope string) (map[str
 		}
 		return contextOutput(e.Name, banner), nil
 	case "UserPromptSubmit":
+		if err := r.bindReviewWindow(ctx, e, scope); err != nil {
+			return empty, err
+		}
 		if err := r.Store.ExperienceStartTurn(ctx, r.host(), scope, e.Session, e.TurnID, e.EventID); err != nil {
 			return empty, err
 		}
@@ -197,9 +200,15 @@ func (r Runtime) experience(ctx context.Context, e Event, scope string) (map[str
 		// Counting is best effort: a lost count changes an order, never a delivery.
 		_ = r.Store.RecordRecallHits(hits, matches)
 		cancelHits()
-		if len(live) == 0 {
+		if len(shadow) > 0 {
+			// A shadow hit has a row of its own, also when an admitted record
+			// matched the same call: the second review finds the sessions to
+			// read through these rows, and the live trace below lists only
+			// what went to delivery.
 			info, _ := json.Marshal(map[string]any{"tool": e.Tool, "candidate_ids": shadow, "outcome": "shadow"})
 			_ = r.Store.HookLog(ctx, e.Name, scope, e.Session, "experience_probe", string(info))
+		}
+		if len(live) == 0 {
 			return empty, nil
 		}
 		deliver, cancelDeliver := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -208,7 +217,8 @@ func (r Runtime) experience(ctx context.Context, e Event, scope string) (map[str
 		if err != nil {
 			return empty, err
 		}
-		// The trace lists every record that matched, not only what is delivered.
+		// The trace lists every live record that matched, not only what is
+		// delivered. Shadow matches are on the row above.
 		detail := map[string]any{"tool": e.Tool, "candidate_ids": live, "outcome": challenge.Outcome, "probe_ms": time.Since(start).Milliseconds()}
 		if challenge.ID != "" {
 			detail["challenge_id"] = challenge.ID
@@ -303,9 +313,10 @@ func (r Runtime) experience(ctx context.Context, e Event, scope string) (map[str
 
 // reviewReminder leases the next review batch at a session start, so the
 // reminder reaches a session that is already underway and costs no turn. A
-// lease is held for fifteen minutes: a second session that starts meanwhile
-// finds nothing to claim and says nothing. Compaction and clear re-run the
-// event for a session that already started, so they remind nobody.
+// lease follows its review window's activity and runs out after fifteen
+// minutes without it: a second session that starts meanwhile finds nothing to
+// claim and says nothing. Compaction and clear re-run the event for a session
+// that already started, so they remind nobody.
 func (r Runtime) reviewReminder(ctx context.Context, e Event, scope string) string {
 	if e.Source == "compact" || e.Source == "clear" {
 		return ""
@@ -327,6 +338,31 @@ func (r Runtime) reviewReminder(ctx context.Context, e Event, scope string) stri
 // the window's claim, so working keeps it alive.
 func (r Runtime) reviewWindow(ctx context.Context, e Event, scope string) (bool, error) {
 	return r.Store.ReviewSessionBound(ctx, r.host(), scope, e.Session)
+}
+
+// bindReviewWindow makes the session that submitted a review opening the
+// window of the claim it names. The permission event used to be the only place
+// a session was bound to a claim, and a host mode that approves a review
+// window's calls without asking never emits it: there the lease could not see
+// the window's work and ran out after every claim. The prompt event comes in
+// every mode and carries the opening, so the window is bound before its first
+// tool call and its reads keep the claim alive. A message that does not open
+// with 记忆复审 binds nothing; an opening that binds nothing is logged with
+// the reason, which holds no prompt text.
+func (r Runtime) bindReviewWindow(ctx context.Context, e Event, scope string) error {
+	if e.Prompt == "" {
+		return nil
+	}
+	bound, refusal, err := r.Store.BindReviewWindow(ctx, r.host(), scope, e.Session, e.Prompt)
+	if err != nil {
+		return err
+	}
+	if bound {
+		_ = r.Store.HookLog(ctx, e.Name, scope, e.Session, "review_window_bound", "")
+	} else if refusal != "" {
+		_ = r.Store.HookLog(ctx, e.Name, scope, e.Session, "review_window_unbound", refusal)
+	}
+	return nil
 }
 
 func (r Runtime) logToolShape(ctx context.Context, e Event, scope string, fields map[string]any) error {
