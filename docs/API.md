@@ -145,7 +145,7 @@
 | `cursor` | 字符串 | 查询和结果都没变时，取上一页的 `next_cursor` 看下一页 |
 | `challenge_id` | 字符串 | hook 实际下发过的触发凭证。自己主动检索时不要带 |
 
-**返回。** `items`、`has_more`、`next_cursor`、`dropped_terms`、`query_count`、`receipt_id`、`candidate_states`（候选各自的送达状态）、`challenge_outcome`（这次凭证是否被应答）、`maintenance_due`（是否到了清理提醒）和 `notice`。每一项含 `id`、`root_id`、`title`、`source_kind`（`experience`、`agreement_reference` 或 `legacy_evidence`）、正文、`recall_state` 和 `recall_status`（`pending` 待审、`shadow` 只记命中、`approved` 可提醒、`silent` 不提醒、空串是升级前写入的存量），以及匹配到的查询与词。允许提醒的记录排在前面。整段响应不超过 8 KiB，装不下就分页，不截断正文。
+**返回。** `items`、`has_more`、`next_cursor`、`dropped_terms`、`query_count`、`receipt_id`、`candidate_states`（候选各自的送达状态）、`challenge_outcome`（这次凭证是否被应答）、`maintenance_due`（是否到了清理提醒）和 `notice`。每一项含 `id`、`root_id`、`title`、`source_kind`（`experience`、`agreement_reference` 或 `legacy_evidence`）、正文、`recall_state` 和 `recall_status`（`pending` 待审、`shadow` 只记命中、`approved` 可提醒、`reminded` 每关联提醒一次、不拦截、`silent` 不提醒、空串是升级前写入的存量），以及匹配到的查询与词。允许提醒的记录排在前面。整段响应不超过 8 KiB，装不下就分页，不截断正文。
 
 **会被丢弃的词。** 中文按相邻两字索引，所以单个汉字、或拆开后只剩单字符的词（如 `0.6.4`）检索不了。这类词被丢弃并列在 `dropped_terms` 里，所以不要把单字当成必须命中的条件；一组查询的词全被丢弃时才报错。
 
@@ -195,7 +195,7 @@
 | `SessionStart`、`UserPromptSubmit` | 会话开始或用户输入 | 可选的附加上下文，例如融合提示、清理提醒，或本项目有待复审记录时的一段复审提醒（带领取码，见「召回复审」）。`UserPromptSubmit` 的消息以 `记忆复审` 开头时，这个会话就是复审窗口：服务在这里把它绑定到消息点名的领取码，不带领取码时为它签发并绑定（见「召回复审」）；绑定本身不返回内容 |
 | `PermissionRequest`（仅 ZCode） | 请求授权的工具名和入参 | 复审窗口的打开和它份内的工作返回 `decision: "approve"`；复审窗口里其余的请求返回 `decision: "block"` 和给模型的理由，不弹给用户；不在复审窗口里的请求一律不返回，照常问用户。不产生授权请求的会话模式（ZCode 的自主模式）不会发这个事件，复审窗口在那里靠开场消息绑定 |
 
-**只有允许提醒的记录才会拦截。** 新写入的记录是待审，不拦截；一次 `recall` 判定就放行。只有复审在判定里明确要求（规则易误触发或适用范围拿不准）的记录先进影子（只记命中），由下一次复审核对命中后放行。一个会话里硬拦截有上限（默认 5 次），超过后同一记录只在附加上下文里提示一次，不再拦截。复审窗口自己不会被拦截。
+**只有允许提醒的记录才会拦截。** 新写入的记录是待审，不拦截；一次 `recall` 判定放行为 `reminded`：参与匹配、每个关联提醒一次事实，但不参与查询挑战、不拦截调用。只有复审在判定里明确要求（规则易误触发或适用范围拿不准）的记录先进影子（只记命中），有新命中后由下一次复审核对命中再放行为 `approved`。一个会话里硬拦截有上限（默认 5 次），超过后同一记录只在附加上下文里提示一次，不再拦截。复审窗口自己不会被拦截。同一领取码重复交回同一条同判决只重放原结果；换判决按冲突整批退回。
 
 **`PermissionRequest` 放行的范围。** 只有这几类：首条消息以 `记忆复审` 开头的 `CreateSession`（带着本项目签发的领取码；或者不带领取码、由服务现场签发）；复审窗口调用 `memory_cleanup` 的 `review_claim`（带领取码，主动复审的窗口不带）；复审窗口调用另外三个复审动作和只读的记忆工具。写入工具、Shell、其它工具、别的会话，一律不替用户决定。开窗口的那个会话不能自己领复审，复审过的会话不能再开复审窗口；没有窗口被打开时，任何会话不带领取码都领不到复审。复审窗口里，上列之外的请求（Shell 命令、写文件、写入工具、清理步骤、再开窗口等）直接拒绝，理由返回给模型，所以复审窗口不会停在授权上；别的会话里这些请求照常问用户。
 

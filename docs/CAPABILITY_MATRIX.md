@@ -41,8 +41,8 @@
 | 宿主适配器 | 1 | 1 | 0 | 2 | ZCode 有原生证据；Codex 自测；Qoder 下一轮 |
 | 文档与自说明 | 9 | 0 | 0 | 0 | 接口文档与程序逐项一致，示例都是测试 |
 | 验收与发布 | 13 | 5 | 0 | 0 | 0.6.6 还没有打包和发布，本机仍装着 0.6.5；0.6.5 已由分发流程发布，8 个发布资产已核对；回退和其它平台仍是上一版或合成库的结论 |
-| 唤醒准入与复审 | 42 | 2 | 2 | 3 | 接口、门槛和状态流转都有测试，真实会话里走通了一轮；主模型不会被开头的提醒带动自己开窗，模型的判定质量只有一个样本；自主模式下窗口的绑定与续租已改到开场消息上，机制有测试，真机上还没有复测；影子复审改为读会话后判断，真机上还没有跑过 |
-| 合计 | 162 | 12 | 3 | 7 | 184 格 |
+| 唤醒准入与复审 | 45 | 2 | 2 | 3 | 接口、门槛和状态流转都有测试，真实会话里走通了一轮；主模型不会被开头的提醒带动自己开窗，模型的判定质量只有一个样本；自主模式下窗口的绑定与续租已改到开场消息上，机制有测试，真机上还没有复测；影子复审改为读会话后判断，真机上还没有跑过 |
+| 合计 | 165 | 12 | 3 | 7 | 187 格 |
 
 上一版是 114 格：✅89、⚠️8、❌12、❓5。原来的 12 个不成立项解决了 11 个，剩 1 个按决定留到下一轮；原来的 8 个带限制项解决了 4 个；新增 17 格，其中 2 格带限制、1 格未验证。总览由脚本按逐格计数核对。
 
@@ -283,7 +283,10 @@ Codex 那一行里 `lifecycle` 的失败原因在测试脚本：它只终止了 
 | 样本按本项目的工具规则回放：命中样本必须触发，未命中样本必须不触发 | ✅ | `Go:TestCueSamplesAreReplayedThroughTheToolRules`；`E2E`：未命中样本也会触发的规则被退回 |
 | 依赖上一个工具结果的规则不能用样本验证，退回时说明原因 | ✅ | `Go:TestCueSamplesAreReplayedThroughTheToolRules` |
 | 一条不合格，整批退回，什么都不保存 | ✅ | `Go:TestSubmitReviewGatesRecallOnSamples`；`E2E`：被退回后记录仍是待审 |
-| 一次 `recall` 就放行新记录：规则参与匹配，可以提醒；判定显式要求 `shadow` 时先进影子，只记命中不打断，和已准入记录同一次调用命中时，影子另记一行 | ✅ | `Go:TestShadowRecordIsCountedAndLoggedButNeverDelivered`、`TestShadowHitSharesACallWithAnAdmittedRecord`、`TestSubmitReviewGatesRecallOnSamples`（一次判 `recall` 即 approved，`shadow: true` 才入影子）；`E2E` |
+| 一次 `recall` 就放行新记录：新记录放行为 `reminded`，匹配并在每个关联提醒一次事实，不参与查询挑战、不打断调用；判定显式要求 `shadow` 时先进影子，只记命中不打断，和已准入记录同一次调用命中时，影子另记一行 | ✅ | `Go:TestShadowRecordIsCountedAndLoggedButNeverDelivered`、`TestShadowHitSharesACallWithAnAdmittedRecord`、`TestSubmitReviewGatesRecallOnSamples`（一次判 `recall`，待审记入 `reminded`，`shadow: true` 才入影子；提醒一次后同调用静默）、`TestDeliveryRemindedNeverEnlargesAnAdmittedRecordChallenge`（新旧混合命中时旧挑战不变大、新记录不产生 query_required）；`E2E`：场景脚本覆盖一次放行为 reminded |
+| 同一领取码下同判决重试幂等：重复交回原结果，不再写一行，影子不会悄悄转正；不同判决按冲突整批退回 | ✅ | `Go:TestSubmitReviewSameDecisionRetryIsIdempotent` |
+| 无命中新观察的影子不再被反复领取：每次判定记录它看到的命中数，命中数超过它才回到队列 | ✅ | `Go:TestSubmitReviewGatesRecallOnSamples`（无命中不再领取、首次命中后回来）；`Go`：`TestRecallReviewRunsThroughTheCleanupTool`（server 层同样断言） |
+| 纯补充证据的修订继承复审状态（approved/shadow/silent/reminded），实质修改回到待审 | ✅ | `Go:TestSupplementInheritsTheReviewedRecallState`（四状态继承 + revise 实质变化重置 pending） |
 | 影子记录由第二次复审放行：回包带它命中过的会话和要求进影子那次写的 `changes`，第 6 条让复审先通读会话、写完结论再对照 `matches`；回包写明计数里有几次没有明细（`hits_without_detail`），第 6 条把“还没有命中”和“计数在、明细不在”分开 | ✅ | `Go:TestReviewItemNamesHitSessionsAndTheJudgment`（含计 10 次、日志 7 次时报 3）、`TestCueSamplesAreReplayedThroughTheToolRules`、`TestSubmitReviewGatesRecallOnSamples`；`E2E`：第二批带回命中过的会话、`changes`，`hits_without_detail` 为 0 |
 | 影子和已准入记录同一次调用命中：已准入的拦截，影子不拦截，两边各计一次、各记一行 | ✅ | `Go:TestShadowHitSharesACallWithAnAdmittedRecord`。核实使用者转来的复审报告时查出的：混合命中时影子被计数却从不入日志，`recall_hits` 和日志对不上 |
 | 真实复审窗口按会话判断影子记录：读会话、写下结论、再对照命中 | ❓ | 机制有测试，`E2E` 只验证回包字段。模型按第 6 条读会话后判得准不准、会不会顺着入口词找关系，要在装上新版的真实项目上看一轮；ZCode 的读会话视图只有任务和叙述，没有时间戳和工具调用，判到会话一级 |
@@ -377,7 +380,7 @@ F 在宿主执行，不在服务端。这一轮不改它的逻辑，只更新提
 | 新写入的记录 | 待审：可读、可检索，不提醒 | 已实现 |
 | 复审由谁做、在哪做 | 宿主自己做，在独立的新窗口里，不占当前任务 | 已实现，真实会话里走通一轮；主模型不会被开头的提醒带动自己开窗，见第 13 节 |
 | 判 `recall` 的门槛 | 外部证据、从代码推不出的部分、会改变的动作，加上按真实工具规则回放通过的正负样本 | 已实现 |
-| 放行的节奏 | 一次 `recall` 就放行；规则易误触发或范围拿不准时判定显式要求 `shadow`（只记命中），第二次复审放行；存量记录直接放行 | 已实现 |
+| 放行的节奏 | 一次 `recall` 放行为 `reminded`（每关联提醒一次、不打断）；规则易误触发或范围拿不准时判定显式要求 `shadow`（只记命中），有新命中后第二次复审放行为 approved；存量记录直接放行 | 已实现 |
 | 打断的代价 | 一个会话最多硬提醒 5 次；复审窗口不被唤醒 | 已实现 |
 | 宁漏勿扰 | 判不了就 `unverified`，不值得就 `silent`；一条不合格整批退回 | 已实现 |
 

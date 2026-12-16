@@ -206,6 +206,132 @@ func TestWriteComparisonSupplementAppendsIndependentSource(t *testing.T) {
 	}
 }
 
+// replaceSeededEvidence rewrites the stored profile of one seeded entry so its
+// evidence and cue references name the given references, keeping the two in
+// step the way a validated write would, so a draft citing a new source is
+// comparable to the entry rather than its exact structural duplicate.
+func replaceSeededEvidence(t *testing.T, s *Store, id string, references string) {
+	t.Helper()
+	r, err := s.Read(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := *r.Entry.Profile.Experience
+	x.Evidence = []ExperienceEvidence{{Kind: "business", Reference: references, Observation: "Synthetic snapshot for item A."}}
+	for i := range x.Cues {
+		x.Cues[i].EvidenceRefs = []string{references}
+	}
+	r.Entry.Profile.Experience = &x
+	profile, _ := json.Marshal(r.Entry.Profile)
+	if _, err = s.db.ExecContext(ctx, "UPDATE entry_profiles SET profile_json=? WHERE entry_id=?", string(profile), id); err != nil {
+		t.Fatal(err)
+	}
+	// The experience key of the rewritten profile is what a new draft compares
+	// against; register it so the fixture's identity is what the write path sees.
+	if _, err = s.db.ExecContext(ctx, "DELETE FROM experience_keys WHERE scope=?", r.Entry.Scope); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.ExecContext(ctx, "INSERT OR IGNORE INTO experience_keys VALUES(?,?,?)", r.Entry.Scope, experienceKey(&x), r.Entry.RootID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A supplement keeps the recall state the review gave the previous version:
+// only evidence is added, so approved, shadow, silent and reminded versions
+// stay what they were and no review restarts. A cue change is material even
+// under a supplement: the new version goes back to pending.
+func TestSupplementInheritsTheReviewedRecallState(t *testing.T) {
+	// Each table row is its own store: an earlier row's seeded record must not
+	// shadow the next one's comparison.
+	for _, table := range []struct {
+		name  string
+		state int
+	}{
+		{"approved", RecallApproved},
+		{"shadow", RecallShadow},
+		{"silent", RecallSilent},
+		{"reminded", RecallReminded},
+	} {
+		s, _, in := comparisonFixture(t)
+		corroborate := func(reference string) ExperienceWrite {
+			out := in
+			out.RequestID = "corroborate-" + reference
+			out.Experience.Evidence = []ExperienceEvidence{{Kind: "business", Reference: reference, Observation: "Independent dated ledger for item A."}}
+			for i := range out.Experience.Cues {
+				out.Experience.Cues[i].EvidenceRefs = []string{reference}
+			}
+			out.Admission.EvidenceRef = reference
+			return out
+		}
+		state := func(id string) int {
+			var v int
+			if err := s.db.QueryRowContext(ctx, "SELECT recall_state FROM entries WHERE id=?", id).Scan(&v); err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
+		supplement := corroborate("fixture:ledger-" + table.name)
+		seeded := seedExperience(t, s, supplement)
+		supplement.RequestID = "live-" + table.name
+		// The seeded record keeps the ORIGINAL fixture evidence so the live
+		// draft, whose only difference is the new ledger source, is comparable
+		// to it rather than its exact structural duplicate.
+		replaceSeededEvidence(t, s, seeded.ID, "fixture:config-snapshot")
+		if err := s.ForceRecallState(ctx, seeded.ID, table.state); err != nil {
+			t.Fatal(err)
+		}
+		pending, err := s.RecordExperience(ctx, supplement)
+		if err != nil || pending.Status != "needs_comparison" {
+			t.Fatal(table.name, "corroboration skipped comparison", pending, err)
+		}
+		resolved, err := s.RecordExperience(ctx, withResolution(supplement, "supplement", seeded.ID, pending.ComparisonToken))
+		if err != nil || resolved.Action != "supplement" || resolved.ID == seeded.ID {
+			t.Fatal(table.name, "supplement lineage wrong", resolved, err)
+		}
+		if got := state(resolved.ID); got != table.state {
+			t.Fatal(table.name, "an evidence-only supplement reset the review", got)
+		}
+		// A cue-rule change is material even when the draft also corroborates:
+		// the supplement merge keeps the old rules by construction, so a rules
+		// change can only land through a revise. The revise keeps the old cue
+		// references (still among the submitted evidence, so only the rule
+		// itself changed) and must go back to pending for a fresh review.
+		stored, err := s.Read(ctx, resolved.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		material := corroborate("fixture:ledger-" + table.name + "-material")
+		material.Experience.Evidence = append([]ExperienceEvidence(nil), stored.Entry.Profile.Experience.Evidence...)
+		material.Experience.Evidence = append(material.Experience.Evidence, ExperienceEvidence{Kind: "business", Reference: "fixture:ledger-" + table.name + "-material", Observation: "Independent dated ledger for item A."})
+		material.Experience.Cues = append([]ExperienceCue(nil), stored.Entry.Profile.Experience.Cues...)
+		material.Experience.Cues[0].Matches = append(append([]CueMatch(nil), stored.Entry.Profile.Experience.Cues[0].Matches...),
+			CueMatch{Rule: matching.Rule{Op: "token"}, Entrances: []string{"settlementCodeV2"}})
+		if cueRulesKey(material.Experience.Cues) == cueRulesKey(stored.Entry.Profile.Experience.Cues) {
+			t.Fatal(table.name, "the material variant did not change any cue rule")
+		}
+		pending, err = s.RecordExperience(ctx, material)
+		if err != nil || pending.Status != "needs_comparison" {
+			t.Fatal(table.name, "material revise skipped comparison", pending, err)
+		}
+		changed, err := s.RecordExperience(ctx, withResolution(material, "revise", resolved.ID, pending.ComparisonToken))
+		if err != nil || changed.Action != "revise" {
+			t.Fatal(table.name, "material revise lineage wrong", changed, err)
+		}
+		if got := state(changed.ID); got != RecallPending {
+			t.Fatal(table.name, "a cue change kept the old review state", got)
+		}
+		// The rules the review verified are what landed: the stored revision
+		// carries the draft's added entrance, not the superseded version's.
+		landed, err := s.Read(ctx, changed.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cueRulesKey(landed.Entry.Profile.Experience.Cues) != cueRulesKey(material.Experience.Cues) {
+			t.Fatal(table.name, "the revise stored different cue rules than its draft")
+		}
+	}
+}
+
 func TestWriteComparisonDeferWritesNothing(t *testing.T) {
 	s, _, in := comparisonFixture(t)
 	if _, err := s.RecordExperience(ctx, in); err != nil {

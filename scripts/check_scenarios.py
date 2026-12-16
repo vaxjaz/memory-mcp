@@ -546,7 +546,8 @@ def review(report, rig):
     ok, out = rig.call("memory_cleanup", {"action": "review_release", "scope": SCOPE_A, "review_code": code_text})
     report.check("review_release ends the claim", ok and out.get("done") is True, out)
 
-    # The shadow record waits for a second review, which the next session start offers.
+    # The shadow record has one hit, so a second review is offered; a shadow
+    # without a hit since its last decision would wait for one instead.
     code, out, _ = rig.hook("SessionStart", "review-main-2", rig.a)
     context = out.get("hookSpecificOutput", {}).get("additionalContext", "")
     second = (re.search(r"记忆复审 领取码 ([0-9a-f]{32})", context) or [None, None])[1]
@@ -578,11 +579,36 @@ def review(report, rig):
     code, out, _ = rig.hook("PreToolUse", "review-worker-4", rig.a, tool_name="Read", tool_input={"file_path": "entQuiet.txt"}, tool_use_id="rv-4")
     report.check("a silent record does not match", code == 0 and out == {}, out)
     rig.call("memory_cleanup", {"action": "review_release", "scope": SCOPE_A, "review_code": batch["batch"]["code"]})
+    # One plain recall on a pending record admits it as remind-only: it matches,
+    # reminds once per association without blocking, and stays quiet after that.
+    ok, fresh = write(rig, draft(rig, "Scenario: the billing batch is scheduled upstream.", "entRemind", "w-remind", "scenario remind fact"))
+    ok, batch = rig.call("memory_cleanup", {"action": "review_claim", "scope": SCOPE_A})
+    remind_code = batch.get("batch", {}).get("code")
+    cue_fresh = {"cue_id": "c1", "label": "scenario", "evidence_refs": ["ev1"], "matches": [{"op": "token", "entrances": ["entRemind"]}],
+                 "samples": {"hit": {"tool_name": "Read", "tool_input": {"file_path": "docs/entRemind.txt"}},
+                             "miss": {"tool_name": "Read", "tool_input": {"file_path": "docs/notes.txt"}}}}
+    ok, out = rig.call("memory_cleanup", {"action": "review_submit", "scope": SCOPE_A, "review_code": remind_code,
+                                          "decisions": [{"entry_id": fresh["id"], "verdict": "recall",
+                                                         "evidence": [{"reference": "ev1", "supports": "the schedule comes from the upstream system"}],
+                                                         "non_derivable": "The scheduling is configured outside this repository.",
+                                                         "changes": "Read the upstream schedule before changing the batch job.",
+                                                         "cues": [cue_fresh]}]})
+    report.check("one recall verdict admits a pending record as remind-only",
+                 ok and out.get("review", {}).get("outcomes", [{}])[0].get("recall_status") == "reminded", out)
+    code, out, _ = rig.hook("PreToolUse", "remind-worker-1", rig.a, tool_name="Read", tool_input={"file_path": "entRemind.txt"}, tool_use_id="rm-1")
+    context = (out.get("hookSpecificOutput") or {}).get("additionalContext", "") or ""
+    report.check("a remind-only record is not delivered through the block decision",
+                 code == 0 and not out.get("decision"), out)
+    code, out, _ = rig.hook("PreToolUse", "remind-worker-1", rig.a, tool_name="Read", tool_input={"file_path": "entRemind.txt"}, tool_use_id="rm-2")
+    report.check("the same entrance stays quiet after the first reminder",
+                 code == 0 and out == {}, out)
+    rig.call("memory_cleanup", {"action": "review_release", "scope": SCOPE_A, "review_code": remind_code})
     ok, out = rig.call("memory_cleanup", {"action": "review_claim", "scope": SCOPE_A})
     report.check("with nothing waiting no review is started", not ok and "nothing is waiting" in out, out)
     ok, stats = rig.call("memory_cleanup", {"action": "review_stats", "scope": SCOPE_A})
     report.check("review_stats sums up the project",
                  ok and stats["recall_stats"]["pending"] == 0 and stats["recall_stats"]["shadow"] == 0 and stats["recall_stats"]["silent"] == 1
+                 and stats["recall_stats"]["reminded"] == 1
                  and stats["recall_stats"]["admitted"] >= 1 and not stats["recall_stats"].get("active_claim"), stats.get("recall_stats"))
 
     # A record a cleanup archived never interrupts, so there is nothing to review.

@@ -126,6 +126,10 @@ type DeliveryFact struct {
 	// Fact reports whether a quotable body fact exists for this match: legacy
 	// cue text, or the fact/counterexample derived from this version's body.
 	Fact bool
+	// Remind is set on a first admission (recall_state=5): the match is
+	// delivered as a short non-blocking association reminder whatever the
+	// body/cue delivery state is, and never enters a challenge.
+	Remind bool
 }
 type DeliveryDecision struct {
 	Kind    string
@@ -134,7 +138,7 @@ type DeliveryDecision struct {
 
 // This function contains no task, tool-name, time, count or semantic judgement.
 func DecideExperienceDelivery(facts []DeliveryFact) DeliveryDecision {
-	unseen, cues := []ExperienceMatch{}, []ExperienceMatch{}
+	unseen, cues, reminded := []ExperienceMatch{}, []ExperienceMatch{}, []ExperienceMatch{}
 	seen := map[string]bool{}
 	for _, f := range facts {
 		key := f.Match.ID + ":" + f.Match.CueID
@@ -142,7 +146,11 @@ func DecideExperienceDelivery(facts []DeliveryFact) DeliveryDecision {
 			continue
 		}
 		seen[key] = true
-		if !f.Body {
+		if f.Remind {
+			// A first admission only reminds: it shunts before any challenge,
+			// so an unseen body of a state-5 record is not a challenge either.
+			reminded = append(reminded, f.Match)
+		} else if !f.Body {
 			unseen = append(unseen, f.Match)
 		} else if !f.Cue && f.Fact {
 			cues = append(cues, f.Match)
@@ -150,6 +158,9 @@ func DecideExperienceDelivery(facts []DeliveryFact) DeliveryDecision {
 	}
 	if len(unseen) > 0 {
 		return DeliveryDecision{"challenge", unseen}
+	}
+	if len(reminded) > 0 {
+		return DeliveryDecision{"reminded", reminded}
 	}
 	if len(cues) > 0 {
 		return DeliveryDecision{"cues", cues}
@@ -188,12 +199,46 @@ func (s *Store) ChallengeExperience(ctx context.Context, host, scope, session, n
 	consumer := deliveryConsumer(host, scope, session, project, generation)
 
 	var facts []DeliveryFact
+	remindedSeen := map[string]bool{}
 	for _, m := range matches {
-		var valid int
-		if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM entries WHERE id=? AND root_id=? AND scope=? AND current=1 AND needs_review=0 AND recall_state IN (0,3) AND NOT EXISTS(SELECT 1 FROM managed_entries s WHERE s.root_id=entries.root_id AND s.state<>'active')", m.ID, m.RootID, scope).Scan(&valid); err != nil {
-			return out, err
+		var state int
+		if err = tx.QueryRowContext(ctx, "SELECT recall_state FROM entries WHERE id=? AND root_id=? AND scope=? AND current=1 AND needs_review=0 AND NOT EXISTS(SELECT 1 FROM managed_entries s WHERE s.root_id=entries.root_id AND s.state<>'active')", m.ID, m.RootID, scope).Scan(&state); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return out, err
+			}
+			continue
 		}
-		if valid == 0 {
+		if !recallIsMatched(state) && state != RecallPending {
+			continue
+		}
+		if state == RecallReminded {
+			// A first admission reminds once per association: any earlier
+			// emission for this entry, this cue or another, spent the line. A
+			// reservation left by a dead emitter is recovered, as elsewhere.
+			var status, owner string
+			err = tx.QueryRowContext(ctx, "SELECT status,owner FROM experience_cue_deliveries WHERE consumer=? AND entry_id=? LIMIT 1", consumer, m.ID).Scan(&status, &owner)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return out, err
+			}
+			if err == nil {
+				if status != "reserved" || processAlive(owner) {
+					continue
+				}
+				if _, er := tx.ExecContext(ctx, "DELETE FROM experience_cue_deliveries WHERE consumer=? AND entry_id=? AND status='reserved'", consumer, m.ID); er != nil {
+					return out, er
+				}
+			}
+			if remindedSeen[m.ID] {
+				// Several cues of one record match; the association is one line.
+				continue
+			}
+			remindedSeen[m.ID] = true
+			// The cue line keeps the association its cue named, so the
+			// reminder is delivered even before the body was ever read.
+			facts = append(facts, DeliveryFact{Match: m, Body: true, Cue: false, Fact: m.shortFact() != "", Remind: true})
+			continue
+		}
+		if state != RecallLegacy && state != RecallApproved {
 			continue
 		}
 		var body, cue int

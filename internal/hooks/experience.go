@@ -239,6 +239,9 @@ func (r Runtime) experience(ctx context.Context, e Event, scope string) (map[str
 			out["_cue_emission"] = challenge.EmissionID
 			return out, nil
 		}
+		// Only a query_required challenge blocks. A fresh admission
+		// (reminded) and a new-association cue line both arrive through
+		// challenge.Context above and never stop the call.
 		if challenge.Outcome != memory.ChallengeQueryRequired {
 			return empty, nil
 		}

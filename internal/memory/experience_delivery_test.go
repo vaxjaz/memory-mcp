@@ -1,9 +1,9 @@
 package memory
 
 import (
-"github.com/vaxjaz/memory-mcp/internal/matching"
 	"encoding/json"
 	"fmt"
+	"github.com/vaxjaz/memory-mcp/internal/matching"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,8 +43,8 @@ func deliveryFixture(t *testing.T) (*Store, string, ExperienceWrite) {
 	in.Admission = &ExperienceAdmission{FutureDecision: "修改备注时单独核对日志的数据来源。", EvidenceRef: "fixture:counterexample"}
 	in.Experience.Evidence = []ExperienceEvidence{{Kind: "business", Reference: "fixture:counterexample", Observation: "合成实验只验证投递协议，不是真实业务事故"}}
 	in.Experience.Cues = []ExperienceCue{
-		{ID: "remark", Label: "备注变化", EvidenceRefs: []string{"fixture:counterexample"}, Matches: []CueMatch{{Rule:matching.Rule{Op:"token"},Entrances:[]string{"WorkOrder.remark"}}, {Rule:matching.Rule{Op:"token"},Entrances:[]string{"RemarkInput.java"}}, {Rule:matching.Rule{Op:"token", Normalize:"whitespace"},Entrances:[]string{"调整回馈备注"}}}},
-		{ID: "log_input", Label: "取值入口", EvidenceRefs: []string{"fixture:counterexample"}, Matches: []CueMatch{{Rule:matching.Rule{Op:"token"},Entrances:[]string{"FeedbackLogBuilder.build"}}, {Rule:matching.Rule{Op:"token"},Entrances:[]string{"FeedbackLogBuilder.java"}}, {Rule:matching.Rule{Op:"token", Normalize:"whitespace"},Entrances:[]string{"生成回馈日志"}}}},
+		{ID: "remark", Label: "备注变化", EvidenceRefs: []string{"fixture:counterexample"}, Matches: []CueMatch{{Rule: matching.Rule{Op: "token"}, Entrances: []string{"WorkOrder.remark"}}, {Rule: matching.Rule{Op: "token"}, Entrances: []string{"RemarkInput.java"}}, {Rule: matching.Rule{Op: "token", Normalize: "whitespace"}, Entrances: []string{"调整回馈备注"}}}},
+		{ID: "log_input", Label: "取值入口", EvidenceRefs: []string{"fixture:counterexample"}, Matches: []CueMatch{{Rule: matching.Rule{Op: "token"}, Entrances: []string{"FeedbackLogBuilder.build"}}, {Rule: matching.Rule{Op: "token"}, Entrances: []string{"FeedbackLogBuilder.java"}}, {Rule: matching.Rule{Op: "token", Normalize: "whitespace"}, Entrances: []string{"生成回馈日志"}}}},
 	}
 	receipt, err := s.RecordExperience(ctx, in)
 	if err != nil {
@@ -182,6 +182,64 @@ func TestDeliveryA09A17A22A43(t *testing.T) {
 	}
 }
 
+// A fresh admission (reminded) matches a call that also matched an admitted
+// record: the old record's challenge proceeds exactly as it did before, the
+// new record joins neither the candidate set nor the reason, and its own
+// reminder waits behind the challenge until the old body is delivered.
+func TestDeliveryRemindedNeverEnlargesAnAdmittedRecordChallenge(t *testing.T) {
+	s, p, in := deliveryFixture(t)
+	// An old, approved record with a different entrance but a shared clue:
+	// a call on the new record's entrance must see only the new one.
+	fresh := in
+	fresh.Experience.Fact = "另一条合成业务事实：换汇汇率按记账日而不是提交日取值。"
+	fresh.Experience.Counterexample = ""
+	fresh.Experience.Pitfall = ""
+	fresh.Experience.Evidence = []ExperienceEvidence{{Kind: "business", Reference: "fixture:rate-day", Observation: "合成事实，只验证首次准入的投递"}}
+	fresh.Admission = &ExperienceAdmission{FutureDecision: "看汇率取值前先确认取值日期的口径。", EvidenceRef: "fixture:rate-day"}
+	fresh.Experience.Cues = []ExperienceCue{{
+		ID: "rate_day", Label: "汇率入口", EvidenceRefs: []string{"fixture:rate-day"},
+		Matches: []CueMatch{{Rule: matching.Rule{Op: "token"}, Entrances: []string{"ExchangeRate.byLedgerDay"}}}}}
+	seeded := seedExperience(t, s, fresh)
+	if err := s.ForceRecallState(ctx, seeded.ID, RecallReminded); err != nil {
+		t.Fatal(err)
+	}
+	// The fresh record alone: one reminder, no challenge, no block, once.
+	live := probeDelivery(t, s, p, "ExchangeRate.byLedgerDay")
+	if live.ID != "" || live.Outcome != "reminded" || live.Context == "" {
+		t.Fatal("a fresh admission did not remind", live)
+	}
+	if !strings.Contains(live.Context, "换汇汇率按记账日") {
+		t.Fatal("the reminder does not quote the admitted fact", live.Context)
+	}
+	if again := probeDelivery(t, s, p, "ExchangeRate.byLedgerDay"); again.ID != "" || again.Outcome != "silent" {
+		t.Fatal("the reminder repeated", again)
+	}
+	// The mixed call: the old record keeps exactly its own challenge.
+	mixed, err := s.MatchExperiences(ctx, "project:demo", "WorkOrder.remark ExchangeRate.byLedgerDay")
+	if err != nil || len(mixed) != 2 {
+		t.Fatal("mixed match", mixed, err)
+	}
+	challenge := probeDelivery(t, s, p, "WorkOrder.remark ExchangeRate.byLedgerDay")
+	if challenge.ID == "" || challenge.Outcome != ChallengeQueryRequired {
+		t.Fatal("the old record lost its challenge in a mixed call", challenge)
+	}
+	if len(challenge.Matches) != 1 || challenge.Matches[0].ID == seeded.ID {
+		t.Fatal("the mixed challenge does not carry exactly the old record", challenge.Matches)
+	}
+	for _, m := range challenge.Matches {
+		if m.ID == seeded.ID {
+			t.Fatal("the fresh admission enlarged the old challenge", challenge.Matches)
+		}
+	}
+	// Complete the old record's delivery: its reminder, once it exists, comes
+	// only from an association it has not spent yet.
+	body := nativeLookup(t, s, p, "mixed", challenge.ID, 0)
+	observeDelivery(t, s, "mixed", body)
+	if done := probeDelivery(t, s, p, "WorkOrder.remark ExchangeRate.byLedgerDay"); done.ID != "" || done.Context != "" {
+		t.Fatal("the mixed call produced an unexpected second reminder", done)
+	}
+}
+
 func TestDeliveryA16ActualPageOnly(t *testing.T) {
 	s, p, in := deliveryFixture(t)
 	other := in
@@ -281,7 +339,7 @@ func TestDeliveryA11A27A29(t *testing.T) {
 	in.Experience.Impact, in.Experience.Applicability, in.Experience.Boundary = "", "", ""
 	in.Experience.Counterexample = strings.Repeat("合成反例逐字核对", 30)
 	for i := 0; i < 4; i++ {
-		in.Experience.Cues = append(in.Experience.Cues, ExperienceCue{ID: fmt.Sprintf("fact_%d", i), Label: "隔离关联", EvidenceRefs: []string{"fixture:counterexample"}, Matches: []CueMatch{{Rule:matching.Rule{Op:"token", Normalize:"whitespace"},Entrances:[]string{fmt.Sprintf("业务关联%d", i)}}}})
+		in.Experience.Cues = append(in.Experience.Cues, ExperienceCue{ID: fmt.Sprintf("fact_%d", i), Label: "隔离关联", EvidenceRefs: []string{"fixture:counterexample"}, Matches: []CueMatch{{Rule: matching.Rule{Op: "token", Normalize: "whitespace"}, Entrances: []string{fmt.Sprintf("业务关联%d", i)}}}})
 	}
 	recordAdmitted(t, s, in)
 	all := "业务关联0 业务关联1 业务关联2 业务关联3"
@@ -460,7 +518,7 @@ func TestDeliveryA21A24A28A39Atomic(t *testing.T) {
 	observeDelivery(t, s, "body", o)
 	alias := in
 	alias.Experience.Cues = append([]ExperienceCue(nil), in.Experience.Cues...)
-	alias.Experience.Cues[0].Matches = append(append([]CueMatch(nil), in.Experience.Cues[0].Matches...), CueMatch{Rule:matching.Rule{Op:"token"},Entrances:[]string{"remark.sync.enabled"}})
+	alias.Experience.Cues[0].Matches = append(append([]CueMatch(nil), in.Experience.Cues[0].Matches...), CueMatch{Rule: matching.Rule{Op: "token"}, Entrances: []string{"remark.sync.enabled"}})
 	saved, err := s.RecordExperience(ctx, alias)
 	if err != nil || saved.ID != o.Items[0].ID || !saved.Reused {
 		t.Fatal("A21", saved, err)
@@ -518,7 +576,7 @@ func TestDeliveryA21A24A28A39Atomic(t *testing.T) {
 
 func TestDeliveryA21CodeReferenceRelocation(t *testing.T) {
 	s, p, in := experienceFixture(t)
-	in.Experience.Cues = []ExperienceCue{{ID: "admission", Label: "准入入口", EvidenceRefs: []string{in.Experience.Evidence[0].Reference}, Matches: []CueMatch{{Rule:matching.Rule{Op:"token"},Entrances:[]string{"canDispatchLynOrder"}}}}}
+	in.Experience.Cues = []ExperienceCue{{ID: "admission", Label: "准入入口", EvidenceRefs: []string{in.Experience.Evidence[0].Reference}, Matches: []CueMatch{{Rule: matching.Rule{Op: "token"}, Entrances: []string{"canDispatchLynOrder"}}}}}
 	saved, err := s.RecordExperience(ctx, in)
 	if err != nil {
 		t.Fatal(err)
@@ -535,7 +593,7 @@ func TestDeliveryA21CodeReferenceRelocation(t *testing.T) {
 	in.Experience.Evidence[0].Reference = "fixture:relocated-commit-line"
 	in.Admission.EvidenceRef = in.Experience.Evidence[0].Reference
 	in.Experience.Cues[0].EvidenceRefs = []string{in.Experience.Evidence[0].Reference}
-	in.Experience.Cues[0].Matches = append(in.Experience.Cues[0].Matches,CueMatch{Rule:matching.Rule{Op:"token"},Entrances:[]string{"admission.fixture.enabled"}})
+	in.Experience.Cues[0].Matches = append(in.Experience.Cues[0].Matches, CueMatch{Rule: matching.Rule{Op: "token"}, Entrances: []string{"admission.fixture.enabled"}})
 	again, err := s.RecordExperience(ctx, in)
 	if err != nil || again.ID != saved.ID || !again.Reused {
 		t.Fatal(again, err)

@@ -361,6 +361,15 @@ func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 	if err = s.ReleaseReviewClaim(ctx, "project:demo", other.Code); err != nil {
 		t.Fatal(err)
 	}
+	// A shadow record with no hit since its review is NOT re-offered: nothing
+	// new happened for a second review to read. Its first hit brings it back.
+	quiet, waiting, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || quiet.Code != "" || waiting != 0 {
+		t.Fatal("a hitless shadow record was re-offered", waiting, err)
+	}
+	if err = s.RecordRecallHits(ctx, []ExperienceMatch{{ID: first.ID}}); err != nil {
+		t.Fatal(err)
+	}
 	shadow, waiting, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
 	if err != nil || shadow.Code == "" || waiting != 1 {
 		t.Fatal("shadow record is not offered for a second review", waiting, err)
@@ -391,9 +400,9 @@ func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 	if decided != 4 {
 		t.Fatal("unexpected number of stored decisions", decided)
 	}
-	// One plain recall admits a pending record at once: it matches and may
-	// interrupt without a second verdict. The record is written after the
-	// queue emptied, so its claim is the only one waiting.
+	// One plain recall admits a pending record at once: it matches and never
+	// interrupts. The record is written after the queue emptied, so its claim
+	// is the only one waiting, and the admitted state is remind-only.
 	singles := pendingForReview(t, s, project, "2", reviewFacts[2])
 	if singles.ID == "" {
 		t.Fatal("third pending record")
@@ -407,8 +416,9 @@ func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 		NonDerivable: "对账批次由上游系统排产，代码里看不到。",
 		Changes:      "排查对账批次问题时先看上游排产。",
 		Cues:         reviewedCue("2")}
-	if result, err = s.SubmitReview(ctx, "project:demo", solo.Code, []ReviewDecision{one}); err != nil || result.Outcomes[0].RecallState != RecallApproved {
-		t.Fatal("one recall did not admit the pending record", result, err)
+	result, err = s.SubmitReview(ctx, "project:demo", solo.Code, []ReviewDecision{one})
+	if err != nil || result.Outcomes[0].RecallState != RecallReminded || result.Outcomes[0].RecallStatus != "reminded" {
+		t.Fatal("one recall did not admit the pending record as remind-only", result, err)
 	}
 	if err = s.ReleaseReviewClaim(ctx, "project:demo", solo.Code); err != nil {
 		t.Fatal(err)
@@ -420,8 +430,80 @@ func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 	if err != nil || len(matches) != 2 {
 		t.Fatal("matches after admission", matches, err)
 	}
-	if challenge, err := s.ChallengeExperience(ctx, "zcode", "project:demo", "admit-once", "t1", project, matches); err != nil || challenge.Outcome != ChallengeQueryRequired {
-		t.Fatal("admitted record did not challenge", challenge, err)
+	var fresh *ExperienceMatch
+	for i := range matches {
+		if matches[i].ID == singles.ID {
+			fresh = &matches[i]
+		}
+	}
+	if fresh == nil || fresh.RecallState() != RecallReminded {
+		t.Fatal("the fresh admission does not match as reminded", matches)
+	}
+	live := []ExperienceMatch{*fresh}
+	challenge, err := s.ChallengeExperience(ctx, "zcode", "project:demo", "admit-once", "t1", project, live)
+	if err != nil || challenge.ID != "" || challenge.Outcome != "reminded" || challenge.Context == "" {
+		t.Fatal("a fresh admission did not shunt to a reminder", challenge, err)
+	}
+	if !strings.Contains(challenge.Context, reviewFacts[2]) {
+		t.Fatal("the reminder does not quote the admitted fact", challenge.Context)
+	}
+	// The reminder is non-blocking: no query_required, no challenge ID, and the
+	// same call stays silent afterwards.
+	if again, err := s.ChallengeExperience(ctx, "zcode", "project:demo", "admit-once", "t1", project, live); err != nil || again.Outcome != "silent" {
+		t.Fatal("the first-admission reminder repeated", again, err)
+	}
+}
+
+// A resubmission of a decision this claim already stored is idempotent: the
+// same verdict replays the outcome it produced, stores nothing new and never
+// turns a shadow into an admitted record on its own. A different verdict for
+// the same record under the same code is a conflict and is refused whole.
+func TestSubmitReviewSameDecisionRetryIsIdempotent(t *testing.T) {
+	s, project, _ := experienceFixture(t)
+	record := pendingForReview(t, s, project, "0", reviewFacts[0])
+	s.VerifyCueSamples = func(ctx context.Context, scope, root string, cues []ExperienceCue) ([]string, bool, error) {
+		return nil, true, nil
+	}
+	holdBack := ReviewDecision{EntryID: record.ID, Verdict: ReviewRecall, Shadow: true,
+		Evidence:     []ReviewEvidence{{Reference: "pending:0", Supports: "结算编码的来源", Scope: "测试环境"}},
+		NonDerivable: "线下系统由各环境运维单独配置，代码里看不到。",
+		Changes:      "排查结算编码问题时先确认当前环境配置来源。",
+		Cues:         reviewedCue("0")}
+	claim, _, err := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if err != nil || claim.Code == "" {
+		t.Fatal(claim.Code, err)
+	}
+	first, err := s.SubmitReview(ctx, "project:demo", claim.Code, []ReviewDecision{holdBack})
+	if err != nil || first.Outcomes[0].RecallState != RecallShadow {
+		t.Fatal("the shadow request did not hold the record back", first, err)
+	}
+	// Same verdict, same code: the stored outcome replays; no new row, no
+	// silent promotion of the shadow record.
+	retry, err := s.SubmitReview(ctx, "project:demo", claim.Code, []ReviewDecision{holdBack})
+	if err != nil || len(retry.Outcomes) != 1 || retry.Outcomes[0].RecallState != RecallShadow {
+		t.Fatal("a same-verdict retry did not replay the shadow outcome", retry, err)
+	}
+	if n := decidedBy(t, s, record.ID, claim.Code); n != 1 {
+		t.Fatal("a retry stored a second decision row", n)
+	}
+	// A different verdict for the same record under the same code is refused,
+	// and nothing of the submission lands.
+	conflict := holdBack
+	conflict.Verdict = ReviewSilent
+	conflict.Shadow = false
+	conflict.Changes = "可以从代码直接读出。"
+	if _, err = s.SubmitReview(ctx, "project:demo", claim.Code, []ReviewDecision{conflict}); err == nil || !strings.Contains(err.Error(), "was decided recall") {
+		t.Fatal("a conflicting verdict overwrote the first decision", err)
+	}
+	var state int
+	if err = s.db.QueryRow("SELECT recall_state FROM entries WHERE id=?", record.ID).Scan(&state); err != nil || state != RecallShadow {
+		t.Fatal("a conflicting retry changed the record", state, err)
+	}
+	if n := decidedBy(t, s, record.ID, claim.Code); n != 1 {
+		t.Fatal("a conflicting retry stored a decision", n)
+	}
+	if err = s.ReleaseReviewClaim(ctx, "project:demo", claim.Code); err != nil {
+		t.Fatal(err)
 	}
 }
 

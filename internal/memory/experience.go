@@ -576,6 +576,11 @@ func (s *Store) commitNewRoot(ctx context.Context, in ExperienceWrite, requestFi
 // action/target so replays return the original outcome. action reports the
 // semantic outcome: create (new root), revise (explicit or resolved revision),
 // reuse (exact structural content) or supplement (evidence-only revision).
+// For supplement and revise the previous version's recall state is kept when
+// this submission changes nothing the review verified: evidence only (its
+// identity by reference/path/symbol), with the body, qualifiers and cue rules
+// unchanged, inherits approved/shadow/silent/reminded; anything material
+// resets the new version to pending for a fresh review.
 func (s *Store) commitExperience(ctx context.Context, in ExperienceWrite, requestFingerprint string, x *Experience, action, targetID string, preCommit func(context.Context, *sql.Tx) error) (ExperienceReceipt, error) {
 	var result ExperienceReceipt
 	var body string
@@ -605,8 +610,13 @@ func (s *Store) commitExperience(ctx context.Context, in ExperienceWrite, reques
 	d.preCommit = preCommit
 	// Every new version starts unverified: it may be read, not recalled, until
 	// a recall review admits it. A pure alias update returns earlier in Put and
-	// keeps the version and state it already has.
+	// keeps the version and state it already has. An evidence-only supplement
+	// of a version whose reviewable content is unchanged inherits the state
+	// the review gave it, so a new source does not restart the queue.
 	d.recallState = RecallPending
+	if in.PreviousID != "" && (action == "supplement" || action == "revise") {
+		d.recallState = inheritedRecallState(ctx, s.db, in.PreviousID, x, action)
+	}
 	e, err := s.Put(ctx, d, in.PreviousID)
 	if err != nil {
 		return result, err
@@ -623,6 +633,50 @@ func (s *Store) commitExperience(ctx context.Context, in ExperienceWrite, reques
 		}
 	}
 	return result, nil
+}
+
+// inheritedRecallState reports the recall state a revision or supplement of
+// one current version keeps. A supplement may only add evidence: when the
+// body, qualifiers and cue rules are the ones the review verified, the new
+// version inherits the old state (approved, shadow, silent or reminded) and
+// no review restarts. An explicit revision resets to pending unless it is
+// content-identical to what the review already verified. Anything material
+// — a changed conclusion, scope or rule — returns pending.
+func inheritedRecallState(ctx context.Context, q dbQuerier, previousID string, submitted *Experience, action string) int {
+	if action != "supplement" && action != "revise" {
+		return RecallPending
+	}
+	old, err := scanEntry(q.QueryRowContext(ctx, "SELECT "+columns+" FROM entries WHERE id=? AND current=1", previousID))
+	if err != nil {
+		return RecallPending
+	}
+	// scanEntry reads the entries row only; the experience body lives in the
+	// profile, so it loads here before the guards below can see it.
+	if err := loadGovernance(ctx, q, &old); err != nil || old.Profile == nil || old.Profile.Experience == nil {
+		return RecallPending
+	}
+	// The body identity a supplement may not change is everything but its
+	// evidence: a supplement exists to add evidence, so the evidence set is
+	// exactly the part the comparison must not test. Object prefixes stay
+	// with the identity: they are a data association, not a source.
+	identity := func(x *Experience) string {
+		copyX := *x
+		copyX.Evidence = nil
+		return bodyIdentityKey(&copyX)
+	}
+	if identity(old.Profile.Experience) != identity(submitted) {
+		return RecallPending
+	}
+	// The match rules are what a recall review verified. A supplement may
+	// not touch them; a revision may only when they are unchanged.
+	if cueRulesKey(old.Profile.Experience.Cues) != cueRulesKey(submitted.Cues) {
+		return RecallPending
+	}
+	switch old.RecallState {
+	case RecallApproved, RecallShadow, RecallSilent, RecallReminded:
+		return old.RecallState
+	}
+	return RecallPending
 }
 
 // resolveWriteComparison executes the agent's judged relationship between the
@@ -794,6 +848,8 @@ func PreviewTriggers(e Entry) TriggerPreview {
 		out.RecordStatus = "pending"
 	case e.RecallState == RecallShadow:
 		out.RecordStatus = "shadow"
+	case e.RecallState == RecallReminded:
+		out.RecordStatus = "reminded"
 	case e.NeedsReview:
 		out.RecordStatus = "needs_review"
 	case e.State.State != "active":

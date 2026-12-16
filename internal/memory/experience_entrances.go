@@ -91,15 +91,16 @@ func (s *Store) matchToolInput(ctx context.Context, scope string, input *matchin
 	if tool, ok := input.Fields["tool"].(string); ok {
 		clues = append(clues, tool)
 	}
-	states := "(2,3,0)"
+	states := "(2,3,0,5)"
 	if diagnosis {
-		states = "(0,1,2,3)"
+		states = "(0,1,2,3,5)"
 	}
 	var out []ExperienceMatch
 	// Prefilter once. Only the exact check against individual fields can
 	// confirm an entrance; the combined prefilter may overselect candidates.
 	// Pending and silent experiences stay out of the wake-up index; shadow
-	// entries match so their hits can be counted, and are split by the hook.
+	// entries match so their hits can be counted, and are split by the hook;
+	// a first admission (reminded) matches so it can be reminded once.
 	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT a.entry_id FROM experience_entrances a JOIN entries e ON e.id=a.entry_id WHERE a.scope=? AND e.current=1 AND e.needs_review=0 AND e.recall_state IN `+states+` AND instr(?,a.match_key)>0 ORDER BY a.entry_id LIMIT 2001`, scope, humanSignalKey(normalizedResource(strings.Join(clues, " "))))
 	if err != nil {
 		return nil, err

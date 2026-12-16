@@ -154,7 +154,8 @@ func TestRecallReviewRunsThroughTheCleanupTool(t *testing.T) {
 	if active, err := store.ActiveReviewClaim(context.Background(), "project:demo"); err != nil || active != nil {
 		t.Fatal("claim survived its release", active, err)
 	}
-	// A record may come without cues. It is stored, waits, and is reviewed like any other.
+	// A record may come without cues. It is stored, stays readable and silent,
+	// and is NOT claimable: nothing nominated it for the review queue.
 	bare, err := call(t, session, "memory_experience_record", map[string]any{"scope": "project:demo", "project": project, "title": "没有入口词的合成事实",
 		"admission": map[string]any{"future_decision": "动对账任务前先确认节假日安排。", "evidence_ref": "bare fixture"},
 		"experience": map[string]any{"fact": "对账文件在节假日的次日合并生成。",
@@ -164,12 +165,30 @@ func TestRecallReviewRunsThroughTheCleanupTool(t *testing.T) {
 		t.Fatal("a record without cues was not stored", bare, err)
 	}
 	out, err = call(t, session, "memory_cleanup", map[string]any{"action": "review_claim", "scope": "project:demo"})
+	// The cue-less record is not in the queue, and the shadow record has no
+	// hit yet: with no observation to re-read, nothing is claimable and the
+	// call says so. A plain W without recall rules waits for an explicit
+	// nomination (a resubmission with cues); the shadow waits for its first
+	// hit before a second review reads what it matched.
+	if err == nil || !strings.Contains(out, "nothing is waiting for a review in this project") {
+		t.Fatal("the queue was not empty after the shadow was held back", out, err)
+	}
+	// The shadow's first hit brings it back for its second review, and the
+	// cue-less record is still not in that batch.
+	if err = store.RecordRecallHits(context.Background(), []memory.ExperienceMatch{{ID: receipt.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	out, err = call(t, session, "memory_cleanup", map[string]any{"action": "review_claim", "scope": "project:demo"})
 	output = struct {
 		Batch memory.ReviewBatch `json:"batch"`
 	}{}
-	// A review started on demand takes the pending record first and the shadow
-	// record that waits for the review that asked for the shadow behind it.
-	if err = json.Unmarshal([]byte(out), &output); err != nil || output.Batch.Code == "" || len(output.Batch.Items) != 2 || output.Batch.Items[0].ID != plain.ID || output.Batch.Items[1].ID != receipt.ID {
-		t.Fatal("the record without cues did not reach a review first", out, err)
+	if err = json.Unmarshal([]byte(out), &output); err != nil || output.Batch.Code == "" || len(output.Batch.Items) != 1 || output.Batch.Items[0].ID != receipt.ID {
+		t.Fatal("the shadow record did not return for its second review", out, err)
+	}
+	if output.Batch.Items[0].ID == plain.ID {
+		t.Fatal("the cue-less record reached a review", out)
+	}
+	if output.Batch.Items[0].RecallStatus != "shadow" {
+		t.Fatal("the returning record is not the shadow", output.Batch.Items)
 	}
 }

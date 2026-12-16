@@ -13,6 +13,12 @@ const (
 	RecallShadow   = 2
 	RecallApproved = 3
 	RecallSilent   = 4
+	// RecallReminded is a fresh admission: one review admitted a record that
+	// never interrupted. It matches and reminds once per association, but it
+	// never joins a lookup challenge and never blocks a tool call. Records
+	// admitted before this state existed keep RecallApproved and the
+	// interrupting behaviour they already had.
+	RecallReminded = 5
 )
 
 var recallStateNames = map[int]string{
@@ -21,6 +27,7 @@ var recallStateNames = map[int]string{
 	RecallShadow:   "shadow",
 	RecallApproved: "approved",
 	RecallSilent:   "silent",
+	RecallReminded: "reminded",
 }
 
 func RecallStateName(state int) string {
@@ -31,7 +38,8 @@ func RecallStateName(state int) string {
 }
 
 // recallMayInterrupt reports whether an entry may block a tool call and have
-// its body delivered. Shadow entries match for logging only.
+// its body delivered. Shadow entries match for logging only; a reminded entry
+// delivers a short association reminder but never blocks.
 func recallMayInterrupt(state int) bool {
 	return state == RecallLegacy || state == RecallApproved
 }
