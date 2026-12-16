@@ -184,7 +184,8 @@ var reviewDeferredOrder = fmt.Sprintf(` ORDER BY (SELECT count(*) FROM review_de
 
 // reviewClasses lists what a review may claim, most urgent first: legacy
 // records that still interrupt, noisiest first; pending records in write
-// order; shadow records, which wait for a second verdict.
+// order; shadow records, which wait for the review that asked for them to
+// read what they matched.
 var reviewClasses = []struct{ from, order string }{
 	{reviewLegacyNoisy, " ORDER BY recall_hits DESC, write_order, id"},
 	{reviewPending, reviewDeferredOrder},
@@ -952,8 +953,8 @@ type ReviewItem struct {
 	// the review to read. A hit is wanted or not by what the session was
 	// doing, which only the session tells.
 	Sessions []string `json:"sessions"`
-	// Changes is what the review wrote when it moved the record to shadow:
-	// the check, choice or conclusion the experience claims to change. The
+	// Changes is what the review wrote when it asked for the shadow: the
+	// check, choice or conclusion the experience claims to change. The
 	// review reads a session for that judgment.
 	Changes string `json:"changes,omitempty"`
 	// HitsWithoutDetail counts the hits of recall_hits that the probe log
@@ -1117,7 +1118,7 @@ const ReviewProcedure = `对这一批里的每条记录按顺序做，全部做�
 2. 来源是真的吗？写清哪条外部证据支持事实和适用范围。
 3. 结论从代码推得出来吗？不看记录，只读代码，试着得出同样的结论。限时做；没找到依据就判 unverified，不算通过也不算淘汰。
 4. 它会改变动作吗？写清下次知道的模型会改变哪个检查、选择或结论。写不出来就判 silent。
-5. 只对判 recall 的记录设计召回规则：真实场景里该提醒的那次工具调用做 hit，同一个工具上相似但不该提醒的一次做 miss。找不到精准入口词就判 silent，不要硬凑宽词。
+5. 只对判 recall 的记录设计召回规则：真实场景里该提醒的那次工具调用做 hit，同一个工具上相似但不该提醒的一次做 miss。找不到精准入口词就判 silent，不要硬凑宽词。一次 recall 就放行：默认记录从此可以提醒。只有规则容易误触发、或它的适用范围拿不准时，才把这条判定的 shadow 填 true：记录先只记命中不打断，等下一次复审核对了它的命中再放行。已经在影子里的记录不再需要 shadow。
 6. recall_status 为 shadow（影子）的记录只在记命中、不打断，这一次判的是它的命中落在该提醒的调用上没有。先别看 matches：它是按工具和入口词的汇总，顺着入口词去看，看到的只是规则自己的说法。先盲读会话。这条记录的 sessions 是它命中过的会话，从最新的读起，至少读三个，结论不一致再往下读；用宿主的读会话工具通读，回答三个问题：changes 说这条经验会改变哪个判断；这个判断在这个会话里出现没有；出现时模型是怎么判的。判断没出现，或出现了模型也判对了、用户没有纠正，这个会话不需要提醒。出现了、模型判错了或被用户纠正了，才需要。把每个会话的结论写下来，再看 matches 核对次数和工具。读过的会话都需要提醒，才判 recall 让它转正；有不需要的，是规则找到的话题不是需要，改规则后判 recall，或判 unverified。sessions 为空而 hits_without_detail 为 0，是还没有命中；hits_without_detail 大于 0 的命中是旧版本记下却没留明细的，或已随日志轮出，读不到。这两种都判 unverified，等新的命中；宿主没有读会话的工具、会话已删或读不完，也判 unverified，并写明缺什么。
 宁漏勿扰。不调用 memory_experience_record 或 memory_reference_record，不改代码，不写文件。读代码用读文件工具，读某几行用它的 offset 和 limit。命令只用单条只读命令：wc、sha256sum、grep、rg、cat、head、tail。awk、python、管道、重定向、变量、cd 都会被直接拒绝，复审不等用户批准，所以不要用；确实只有它们才能核实的，判 unverified 并写明缺什么。
 本批交回后再调用一次 memory_cleanup(action="review_claim") 领下一批，直到 complete 为 true；提前结束时调用 memory_cleanup(action="review_release")。
@@ -1276,12 +1277,17 @@ type ReviewSource struct {
 
 type ReviewDecision struct {
 	EntryID      string           `json:"entry_id" jsonschema:"Current ID of a record in this claim's batch."`
-	Verdict      string           `json:"verdict" jsonschema:"recall: worth interrupting for, with cues and samples. silent: not worth interrupting for; the record stays readable. unverified: cannot be decided now; the record stays pending."`
+	Verdict      string           `json:"verdict" jsonschema:"recall: worth interrupting for, with cues and samples; one verdict admits the record unless shadow is set. silent: not worth interrupting for; the record stays readable. unverified: cannot be decided now; the record stays pending."`
 	Evidence     []ReviewEvidence `json:"evidence,omitempty" jsonschema:"Required for recall: which external evidence supports the fact and its scope."`
 	NonDerivable string           `json:"non_derivable,omitempty" jsonschema:"Required for recall: which part could not have been derived from the code at the time."`
 	Changes      string           `json:"changes,omitempty" jsonschema:"Required for recall: which check, choice or conclusion should change once this is known. silent needs a reason here or in non_derivable."`
 	SessionRef   *ReviewSource    `json:"session_ref,omitempty" jsonschema:"Where it happened. Optional; only the IDs are stored."`
 	Cues         []ExperienceCue  `json:"cues,omitempty" jsonschema:"Required for recall: the recall rules, each with hit and miss samples. They replace the record's cues."`
+	// Shadow keeps a pending record matching without interrupting until a
+	// second review has read what it matched. It is the review's call for a
+	// cue that is easily misfired or whose scope is ambiguous; the default
+	// admits after one verdict.
+	Shadow bool `json:"shadow,omitempty" jsonschema:"Optional, default false. Set true only when the cue is easily misfired or its scope is ambiguous: the record then runs as a shadow, matched and counted without interrupting, until a second review admits it. A record that already shadows is admitted either way."`
 }
 
 type ReviewOutcome struct {
@@ -1388,9 +1394,12 @@ func (v *recordValidation) reviewErr() error {
 //   - silent: the record stops being recalled. Its reason is kept.
 //   - unverified: nothing changes; the decision is kept and counts as a deferral.
 //   - recall: the cues replace the record's cues, their samples must fire the
-//     cue and not fire on the miss, and the record moves pending -> shadow,
-//     or shadow -> approved. A legacy record that already interrupts goes
-//     straight to approved: its hits are known.
+//     cue and not fire on the miss, and the record is admitted at once: one
+//     verdict is the default. A pending record moves to shadow only when the
+//     decision itself asks for it, because the cue is easily misfired or its
+//     scope is ambiguous; a record that already shadows is admitted either
+//     way. A legacy record that already interrupts is admitted as well: its
+//     hits are known.
 //
 // A submission that arrives after the claim's lease ran out is still stored
 // when no other review is under way: a window may have waited for an approval
@@ -1535,8 +1544,12 @@ func (s *Store) SubmitReview(ctx context.Context, scope, code string, decisions 
 				issues.add(fmt.Sprintf("decisions[%d].cues", i), "samples cannot be checked in this process")
 				continue
 			}
-			switch e.RecallState {
-			case RecallPending:
+			// One review admits by default. Shadow is what the review asks for
+			// when the cue is easily misfired or its scope is ambiguous: the
+			// record then matches, is counted and interrupts nobody until a
+			// second review reads what it matched.
+			switch {
+			case e.RecallState == RecallPending && in.Shadow:
 				c.state = RecallShadow
 			default:
 				c.state = RecallApproved

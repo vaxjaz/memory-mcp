@@ -283,8 +283,8 @@ Codex 那一行里 `lifecycle` 的失败原因在测试脚本：它只终止了 
 | 样本按本项目的工具规则回放：命中样本必须触发，未命中样本必须不触发 | ✅ | `Go:TestCueSamplesAreReplayedThroughTheToolRules`；`E2E`：未命中样本也会触发的规则被退回 |
 | 依赖上一个工具结果的规则不能用样本验证，退回时说明原因 | ✅ | `Go:TestCueSamplesAreReplayedThroughTheToolRules` |
 | 一条不合格，整批退回，什么都不保存 | ✅ | `Go:TestSubmitReviewGatesRecallOnSamples`；`E2E`：被退回后记录仍是待审 |
-| 通过的新记录先进影子：规则参与匹配，命中被计数，不打断；和已准入记录同一次调用命中时，影子另记一行 | ✅ | `Go:TestShadowRecordIsCountedAndLoggedButNeverDelivered`、`TestShadowHitSharesACallWithAnAdmittedRecord`；`E2E` |
-| 影子记录由第二次复审放行：回包带它命中过的会话和第一次复审写的 `changes`，第 6 条让复审先通读会话、写完结论再对照 `matches`；回包写明计数里有几次没有明细（`hits_without_detail`），第 6 条把“还没有命中”和“计数在、明细不在”分开 | ✅ | `Go:TestReviewItemNamesHitSessionsAndTheJudgment`（含计 10 次、日志 7 次时报 3）、`TestCueSamplesAreReplayedThroughTheToolRules`、`TestSubmitReviewGatesRecallOnSamples`；`E2E`：第二批带回命中过的会话、`changes`，`hits_without_detail` 为 0 |
+| 一次 `recall` 就放行新记录：规则参与匹配，可以提醒；判定显式要求 `shadow` 时先进影子，只记命中不打断，和已准入记录同一次调用命中时，影子另记一行 | ✅ | `Go:TestShadowRecordIsCountedAndLoggedButNeverDelivered`、`TestShadowHitSharesACallWithAnAdmittedRecord`、`TestSubmitReviewGatesRecallOnSamples`（一次判 `recall` 即 approved，`shadow: true` 才入影子）；`E2E` |
+| 影子记录由第二次复审放行：回包带它命中过的会话和要求进影子那次写的 `changes`，第 6 条让复审先通读会话、写完结论再对照 `matches`；回包写明计数里有几次没有明细（`hits_without_detail`），第 6 条把“还没有命中”和“计数在、明细不在”分开 | ✅ | `Go:TestReviewItemNamesHitSessionsAndTheJudgment`（含计 10 次、日志 7 次时报 3）、`TestCueSamplesAreReplayedThroughTheToolRules`、`TestSubmitReviewGatesRecallOnSamples`；`E2E`：第二批带回命中过的会话、`changes`，`hits_without_detail` 为 0 |
 | 影子和已准入记录同一次调用命中：已准入的拦截，影子不拦截，两边各计一次、各记一行 | ✅ | `Go:TestShadowHitSharesACallWithAnAdmittedRecord`。核实使用者转来的复审报告时查出的：混合命中时影子被计数却从不入日志，`recall_hits` 和日志对不上 |
 | 真实复审窗口按会话判断影子记录：读会话、写下结论、再对照命中 | ❓ | 机制有测试，`E2E` 只验证回包字段。模型按第 6 条读会话后判得准不准、会不会顺着入口词找关系，要在装上新版的真实项目上看一轮；ZCode 的读会话视图只有任务和叙述，没有时间戳和工具调用，判到会话一级 |
 | `silent` 之后不再匹配；`unverified` 什么都不改 | ✅ | `Go:TestSubmitReviewGatesRecallOnSamples`；`E2E` |
@@ -377,7 +377,7 @@ F 在宿主执行，不在服务端。这一轮不改它的逻辑，只更新提
 | 新写入的记录 | 待审：可读、可检索，不提醒 | 已实现 |
 | 复审由谁做、在哪做 | 宿主自己做，在独立的新窗口里，不占当前任务 | 已实现，真实会话里走通一轮；主模型不会被开头的提醒带动自己开窗，见第 13 节 |
 | 判 `recall` 的门槛 | 外部证据、从代码推不出的部分、会改变的动作，加上按真实工具规则回放通过的正负样本 | 已实现 |
-| 放行的节奏 | 新记录先进影子（只记命中），第二次复审才放行；存量记录直接放行 | 已实现 |
+| 放行的节奏 | 一次 `recall` 就放行；规则易误触发或范围拿不准时判定显式要求 `shadow`（只记命中），第二次复审放行；存量记录直接放行 | 已实现 |
 | 打断的代价 | 一个会话最多硬提醒 5 次；复审窗口不被唤醒 | 已实现 |
 | 宁漏勿扰 | 判不了就 `unverified`，不值得就 `silent`；一条不合格整批退回 | 已实现 |
 

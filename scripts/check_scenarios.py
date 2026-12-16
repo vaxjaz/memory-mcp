@@ -510,8 +510,9 @@ def review(report, rig):
     cue = {"cue_id": "c1", "label": "scenario", "evidence_refs": ["ev1"], "matches": [{"op": "token", "entrances": ["entReview"]}],
            "samples": {"hit": hit, "miss": {"tool_name": "Read", "tool_input": {"file_path": "docs/notes.txt"}}}}
 
-    def submit(code_value, cues):
-        return rig.call("memory_cleanup", {"action": "review_submit", "scope": SCOPE_A, "review_code": code_value, "decisions": [dict(answer, cues=cues)]})
+    def submit(code_value, cues, shadow=False):
+        return rig.call("memory_cleanup", {"action": "review_submit", "scope": SCOPE_A, "review_code": code_value,
+                                           "decisions": [dict(answer, cues=cues, shadow=shadow)]})
 
     wide = [dict(cue, matches=[{"op": "contains", "entrances": ["Review"]}],
                  samples={"hit": hit, "miss": {"tool_name": "Read", "tool_input": {"file_path": "docs/review-notes.txt"}}})]
@@ -527,8 +528,10 @@ def review(report, rig):
     ok, read = rig.call("memory_read", {"id": saved["id"]})
     report.check("refused decisions leave the record pending", ok and read["entry"].get("recall_state") == 1, read.get("entry"))
 
-    ok, out = submit(code_text, [cue])
-    report.check("a verified recall verdict starts the record as a shadow",
+    # The verdict asks for the shadow: the cue's scope is what the live replay
+    # has to judge, so the record only counts hits for now.
+    ok, out = submit(code_text, [cue], shadow=True)
+    report.check("a recall verdict that asks for the shadow holds the record back",
                  ok and out.get("review", {}).get("outcomes", [{}])[0].get("recall_status") == "shadow", out)
     ok, read = rig.call("memory_read", {"id": saved["id"]})
     report.check("the reviewed cue replaced the record's cue and keeps its samples",

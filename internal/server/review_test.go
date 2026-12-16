@@ -121,6 +121,10 @@ func TestRecallReviewRunsThroughTheCleanupTool(t *testing.T) {
 			"changes":       "先确认当前环境的配置来源。",
 			"cues":          []any{cue(miss)}}
 	}
+	// The decision holds the record back as a shadow: the cue is what the
+	// replay has to judge against the live calls, so the record only counts.
+	heldBack := decision("invoice")
+	heldBack["shadow"] = true
 	submit := func(d map[string]any) (string, error) {
 		return call(t, session, "memory_cleanup", map[string]any{"action": "review_submit", "scope": "project:demo", "review_code": claim.Code, "decisions": []any{d}})
 	}
@@ -130,7 +134,7 @@ func TestRecallReviewRunsThroughTheCleanupTool(t *testing.T) {
 	if refused, err := submit(map[string]any{"entry_id": receipt.ID, "verdict": "recall"}); err == nil || !strings.Contains(refused, "non_derivable") {
 		t.Fatal("a recall without its three answers was admitted", refused, err)
 	}
-	out, err = submit(decision("invoice"))
+	out, err = submit(heldBack)
 	var submitted struct {
 		Review memory.ReviewSubmitResult `json:"review"`
 	}
@@ -164,7 +168,7 @@ func TestRecallReviewRunsThroughTheCleanupTool(t *testing.T) {
 		Batch memory.ReviewBatch `json:"batch"`
 	}{}
 	// A review started on demand takes the pending record first and the shadow
-	// record that waits for its second verdict behind it.
+	// record that waits for the review that asked for the shadow behind it.
 	if err = json.Unmarshal([]byte(out), &output); err != nil || output.Batch.Code == "" || len(output.Batch.Items) != 2 || output.Batch.Items[0].ID != plain.ID || output.Batch.Items[1].ID != receipt.ID {
 		t.Fatal("the record without cues did not reach a review first", out, err)
 	}

@@ -419,7 +419,7 @@ func TestCueSamplesAreReplayedThroughTheToolRules(t *testing.T) {
 		t.Fatal("an unbound project was checked", checked, err)
 	}
 	// Through the store: the review of this project accepts the precise cue
-	// and rejects the wide one, and the record starts running as a shadow.
+	// and rejects the wide one, and a plain recall admits the record at once.
 	s.VerifyCueSamples = func(ctx context.Context, scope, root string, cues []memory.ExperienceCue) ([]string, bool, error) {
 		return VerifyCueSamples(ctx, s.Dir, scope, root, cues)
 	}
@@ -436,9 +436,13 @@ func TestCueSamplesAreReplayedThroughTheToolRules(t *testing.T) {
 	if _, err = s.SubmitReview(testCtx, "project:demo", claim.Code, []memory.ReviewDecision{recall(sampledCue(grep("settlementCode"), grep("settlementCode invoice"), "Grep"))}); err == nil {
 		t.Fatal("a wide cue was admitted")
 	}
-	result, err := s.SubmitReview(testCtx, "project:demo", claim.Code, []memory.ReviewDecision{recall(sampledCue(grep("settlementCode"), grep("invoice"), "Grep"))})
+	// The decision holds the record back as a shadow: the cue's scope is what
+	// the live replay has to judge, so the record only counts hits for now.
+	heldBack := recall(sampledCue(grep("settlementCode"), grep("invoice"), "Grep"))
+	heldBack.Shadow = true
+	result, err := s.SubmitReview(testCtx, "project:demo", claim.Code, []memory.ReviewDecision{heldBack})
 	if err != nil || result.Outcomes[0].RecallState != memory.RecallShadow {
-		t.Fatal("a verified cue did not start as shadow", result, err)
+		t.Fatal("a shadow decision did not hold the record back", result, err)
 	}
 	// The cue the review wrote is the one a live call is matched against.
 	call := event("PreToolUse", p, "worker", "")

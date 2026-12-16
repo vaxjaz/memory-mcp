@@ -281,8 +281,9 @@ func reviewedCue(id string) []ExperienceCue {
 }
 
 // A recall verdict is stored only when its cues pass the sample check. A new
-// record then runs as a shadow; a second recall admits it; silent and
-// unverified do what their names say.
+// record is admitted by that one verdict; only a decision that asks for the
+// shadow holds it back, and a second recall admits it; silent and unverified
+// do what their names say.
 func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 	s, project, _ := experienceFixture(t)
 	first := pendingForReview(t, s, project, "0", reviewFacts[0])
@@ -291,6 +292,8 @@ func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 		NonDerivable: "线下系统由各环境运维单独配置，代码里看不到。",
 		Changes:      "排查结算编码问题时先确认当前环境配置来源。",
 		Cues:         reviewedCue("0")}
+	heldBack := recall
+	heldBack.Shadow = true
 	stored := func() int {
 		var state int
 		if err := s.db.QueryRow("SELECT recall_state FROM entries WHERE id=?", first.ID).Scan(&state); err != nil {
@@ -336,7 +339,7 @@ func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 	if _, err = s.SubmitReview(ctx, "project:demo", other.Code, []ReviewDecision{{EntryID: second.ID, Verdict: "perhaps"}}); err == nil {
 		t.Fatal("unknown verdict accepted")
 	}
-	result, err := s.SubmitReview(ctx, "project:demo", other.Code, []ReviewDecision{recall,
+	result, err := s.SubmitReview(ctx, "project:demo", other.Code, []ReviewDecision{heldBack,
 		{EntryID: second.ID, Verdict: ReviewSilent, Changes: "可以从代码直接读出冻结时间。"}})
 	if err != nil {
 		t.Fatal(err)
@@ -371,6 +374,7 @@ func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 	}
 	s.ReleaseReviewClaim(ctx, "project:demo", shadow.Code)
 	final, _, _ := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	// A shadow record is admitted by a plain recall; the shadow flag is not needed again.
 	if result, err = s.SubmitReview(ctx, "project:demo", final.Code, []ReviewDecision{recall}); err != nil || result.Outcomes[0].RecallState != RecallApproved {
 		t.Fatal("second recall did not admit the record", result, err)
 	}
@@ -380,9 +384,44 @@ func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 	if _, waiting, _ = s.IssueReviewClaim(ctx, "zcode", "project:demo"); waiting != 0 {
 		t.Fatal("admitted and silent records are still queued", waiting)
 	}
+	if err = s.ReleaseReviewClaim(ctx, "project:demo", final.Code); err != nil {
+		t.Fatal(err)
+	}
 	s.db.QueryRow("SELECT count(*) FROM review_decisions").Scan(&decided)
 	if decided != 4 {
 		t.Fatal("unexpected number of stored decisions", decided)
+	}
+	// One plain recall admits a pending record at once: it matches and may
+	// interrupt without a second verdict. The record is written after the
+	// queue emptied, so its claim is the only one waiting.
+	singles := pendingForReview(t, s, project, "2", reviewFacts[2])
+	if singles.ID == "" {
+		t.Fatal("third pending record")
+	}
+	solo, _, _ := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if solo.Code == "" {
+		t.Fatal("no claim for the third pending record", solo)
+	}
+	one := ReviewDecision{EntryID: singles.ID, Verdict: ReviewRecall,
+		Evidence:     []ReviewEvidence{{Reference: "pending:2", Supports: "对账批次的来源", Scope: "测试环境"}},
+		NonDerivable: "对账批次由上游系统排产，代码里看不到。",
+		Changes:      "排查对账批次问题时先看上游排产。",
+		Cues:         reviewedCue("2")}
+	if result, err = s.SubmitReview(ctx, "project:demo", solo.Code, []ReviewDecision{one}); err != nil || result.Outcomes[0].RecallState != RecallApproved {
+		t.Fatal("one recall did not admit the pending record", result, err)
+	}
+	if err = s.ReleaseReviewClaim(ctx, "project:demo", solo.Code); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.ExperienceStartTurn(ctx, "zcode", "project:demo", "admit-once", "t1", "e1"); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := s.MatchExperiences(ctx, "project:demo", "settlementCode")
+	if err != nil || len(matches) != 2 {
+		t.Fatal("matches after admission", matches, err)
+	}
+	if challenge, err := s.ChallengeExperience(ctx, "zcode", "project:demo", "admit-once", "t1", project, matches); err != nil || challenge.Outcome != ChallengeQueryRequired {
+		t.Fatal("admitted record did not challenge", challenge, err)
 	}
 }
 
