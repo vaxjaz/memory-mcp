@@ -93,7 +93,28 @@ func (s *Store) initRecallReview() error {
 	if errors.Is(err, sql.ErrNoRows) {
 		return s.countStoredHistory()
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	// A library whose history was already counted must still get the column a
+	// decision needs: a program of this version opened it once, and an older
+	// library that counted its history through another path did too.
+	return s.ensureDecisionHitColumn()
+}
+
+// ensureDecisionHitColumn adds review_decisions.recall_hits when a library
+// lacks it, whatever its recall_protocol row says. The PRAGMA probe keeps it
+// idempotent on every later open.
+func (s *Store) ensureDecisionHitColumn() error {
+	if _, err := s.db.Exec(`ALTER TABLE review_decisions ADD COLUMN recall_hits INTEGER NOT NULL DEFAULT 0`); err == nil {
+		return nil
+	} else {
+		var present bool
+		if err := s.db.QueryRow("SELECT count(*)>0 FROM pragma_table_info('review_decisions') WHERE name='recall_hits'").Scan(&present); err != nil || !present {
+			return err
+		}
+	}
+	return nil
 }
 
 // countStoredHistory runs once per library, the first time a program with a
@@ -101,14 +122,9 @@ func (s *Store) initRecallReview() error {
 // counted twice and a hook pays one read from then on.
 func (s *Store) countStoredHistory() error {
 	// A library opened before this column lacks the hit count a decision saw;
-	// 0 is the same as "no decision" for the shadow re-claim gate. The PRAGMA
-	// probe below keeps this idempotent on every later open.
-	if _, err := s.db.Exec(`ALTER TABLE review_decisions ADD COLUMN recall_hits INTEGER NOT NULL DEFAULT 0`); err != nil {
-		var present bool
-		err = s.db.QueryRow("SELECT count(*)>0 FROM pragma_table_info('review_decisions') WHERE name='recall_hits'").Scan(&present)
-		if err != nil || !present {
-			return err
-		}
+	// 0 is the same as "no decision" for the shadow re-claim gate.
+	if err := s.ensureDecisionHitColumn(); err != nil {
+		return err
 	}
 	// The event log is created on first use; an older library may lack it.
 	if err := s.InitHooks(context.Background()); err != nil {
@@ -182,8 +198,12 @@ const reviewIsExperience = ` AND needs_review=0 AND EXISTS (SELECT 1 FROM entry_
 const reviewIsActive = ` AND NOT EXISTS (SELECT 1 FROM managed_entries m WHERE m.root_id=entries.root_id AND m.state<>'active')`
 
 // Only experiences wait for a review. Agreements are confirmed by an owner and
-// keep interrupting; records whose evidence moved are not reviewable here.
-const reviewLegacyNoisy = ` FROM entries WHERE current=1` + reviewIsActive + ` AND scope=? AND kind='case' AND recall_state=0 AND recall_hits>0` + reviewIsExperience
+// keep interrupting; records whose evidence moved are not reviewable here. A
+// legacy record with hits, like a shadow, waits for an observation its latest
+// decision has not judged yet: a hitless or repeatedly deferred legacy record
+// is not re-offered until it matches again.
+const reviewLegacyNoisy = ` FROM entries WHERE current=1` + reviewIsActive + ` AND scope=? AND kind='case' AND recall_state=0` + reviewIsExperience +
+	` AND recall_hits > COALESCE((SELECT d.recall_hits FROM review_decisions d WHERE d.entry_id=entries.id ORDER BY d.id DESC LIMIT 1), 0)`
 
 // reviewIsNominated keeps a plain pending record out of the review queue: a
 // record is claimable only when it already has the recall rules a review
@@ -212,11 +232,13 @@ const reviewShadow = ` FROM entries WHERE current=1` + reviewIsActive + ` AND sc
 var reviewDeferredOrder = fmt.Sprintf(` ORDER BY (SELECT count(*) FROM review_decisions d WHERE d.entry_id=entries.id AND d.verdict='%s')>=%d, write_order, id`, ReviewUnverified, reviewDeferralLimit)
 
 // reviewClasses lists what a review may claim, most urgent first: legacy
-// records that still interrupt, noisiest first; pending records that carry
-// recall rules in write order; shadow records, which wait for the review
-// that asked for them to read what they matched. A pending record without
-// cue rules is not claimable: plain W stays searchable and silent until an
-// explicit nomination brings it into the queue.
+// records that still interrupt and matched again since their last decision;
+// pending records that carry recall rules in write order; shadow records,
+// which wait for the review that asked for them to read what they matched.
+// Every class that waits for a new observation — legacy and shadow alike —
+// re-enters the queue only on a hit its latest decision has not judged. A
+// pending record without cue rules is not claimable: plain W stays searchable
+// and silent until an explicit nomination brings it into the queue.
 var reviewClasses = []struct{ from, order string }{
 	{reviewLegacyNoisy, " ORDER BY recall_hits DESC, write_order, id"},
 	{reviewPending, reviewDeferredOrder},
@@ -964,6 +986,88 @@ func (s *Store) RecordRecallHits(ctx context.Context, matches []ExperienceMatch)
 	return err
 }
 
+// RecordRecallHitsForCall is RecordRecallHits with the tool-use ID of the
+// call the matches came from. The identity rows it writes carry no input,
+// result or command, only the call ID and the matched record.
+func (s *Store) RecordRecallHitsForCall(ctx context.Context, callID string, matches []ExperienceMatch) error {
+	if callID == "" || len(callID) > 512 {
+		return s.RecordRecallHits(ctx, matches)
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS recall_hit_calls(call TEXT PRIMARY KEY,entry_ids TEXT NOT NULL,created_at TEXT NOT NULL)`); err != nil {
+		return err
+	}
+	var stored string
+	err = tx.QueryRowContext(ctx, "SELECT entry_ids FROM recall_hit_calls WHERE call=?", callID).Scan(&stored)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	var before []string
+	if err == nil && json.Unmarshal([]byte(stored), &before) == nil && len(before) > 0 {
+		// A retry under the same call ID: only records this call had not
+		// matched yet are new. Counting is best effort; a fault here changes
+		// an order, never a delivery.
+		seen := map[string]bool{}
+		ids := []string{}
+		for _, m := range matches {
+			if !seen[m.ID] {
+				seen[m.ID] = true
+				ids = append(ids, m.ID)
+			}
+		}
+		fresh := []string{}
+		for _, id := range ids {
+			known := false
+			for _, old := range before {
+				if old == id {
+					known = true
+					break
+				}
+			}
+			if !known {
+				fresh = append(fresh, id)
+			}
+		}
+		if len(fresh) == 0 {
+			return tx.Commit()
+		}
+		all, _ := json.Marshal(append(append([]string(nil), before...), fresh...))
+		if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO recall_hit_calls(call,entry_ids,created_at)VALUES(?,?,?)", callID, string(all), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		encoded, _ := json.Marshal(fresh)
+		_, err = tx.ExecContext(ctx, "UPDATE entries SET recall_hits=recall_hits+1 WHERE id IN (SELECT value FROM json_each(?))", string(encoded))
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	seen := map[string]bool{}
+	ids := []string{}
+	for _, m := range matches {
+		if !seen[m.ID] {
+			seen[m.ID] = true
+			ids = append(ids, m.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return tx.Commit()
+	}
+	encoded, _ := json.Marshal(ids)
+	if _, err = tx.ExecContext(ctx, "INSERT OR REPLACE INTO recall_hit_calls(call,entry_ids,created_at)VALUES(?,?,?)", callID, string(encoded), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, "UPDATE entries SET recall_hits=recall_hits+1 WHERE id IN (SELECT value FROM json_each(?))", string(encoded))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ReviewItem is one record of a review batch, with what the review needs.
 type ReviewItem struct {
 	ID             string          `json:"id"`
@@ -1431,8 +1535,9 @@ func (v *recordValidation) reviewErr() error {
 //     call, so a fresh admission interrupts nobody. A pending record moves to
 //     shadow only when the decision itself asks for it, because the cue is
 //     easily misfired or its scope is ambiguous; a record that already
-//     shadows is admitted as approved either way. A legacy record that
-//     already interrupts is admitted as approved as well: its hits are known.
+//     shadows is admitted as reminded either way, so even a second review's
+//     admission never starts interruptions. A legacy record that already
+//     interrupts is admitted as approved as well: its hits are known.
 //
 // A submission that arrives after the claim's lease ran out is still stored
 // when no other review is under way: a window may have waited for an approval
@@ -1565,7 +1670,14 @@ func (s *Store) SubmitReview(ctx context.Context, scope, code string, decisions 
 			continue
 		}
 		if in.Verdict == ReviewUnverified {
-			changes = append(changes, change{verdict: ReviewUnverified, entry: Entry{ID: in.EntryID}, encoded: string(raw)})
+			// The decision must see the observation progress it judged, so a
+			// retry can replay and a hitless re-offer is told apart: the row
+			// carries the record's current hit count.
+			var hits int
+			if er := tx.QueryRowContext(ctx, "SELECT recall_hits FROM entries WHERE id=?", in.EntryID).Scan(&hits); er != nil {
+				return out, er
+			}
+			changes = append(changes, change{verdict: ReviewUnverified, entry: Entry{ID: in.EntryID, RecallHits: hits}, encoded: string(raw)})
 			continue
 		}
 		e, er := scanEntry(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM entries WHERE id=? AND current=1", in.EntryID))
@@ -1615,14 +1727,16 @@ func (s *Store) SubmitReview(ctx context.Context, scope, code string, decisions 
 			// One review admits by default. Shadow is what the review asks for
 			// when the cue is easily misfired or its scope is ambiguous: the
 			// record then matches, is counted and interrupts nobody until a
-			// second review reads what it matched. A pending record that was
-			// admitted starts as reminded: it matches and quotes its fact once
-			// per association, but never blocks a call. A record that already
-			// interrupts (approved or legacy) keeps its verdict as approved.
+			// second review reads what it matched. A record that never
+			// interrupted — pending or shadow — is admitted as reminded: it
+			// matches and quotes its fact once per association, but never
+			// blocks a call, and the second review's admission of a shadow is
+			// soft the same way. A record that already interrupts (approved or
+			// legacy) keeps its verdict as approved: its hits are known.
 			switch {
 			case e.RecallState == RecallPending && in.Shadow:
 				c.state = RecallShadow
-			case e.RecallState == RecallPending:
+			case e.RecallState == RecallPending, e.RecallState == RecallShadow:
 				c.state = RecallReminded
 			default:
 				c.state = RecallApproved
@@ -1708,15 +1822,15 @@ func decisionsElsewhere(ctx context.Context, q reviewQuerier, scope, code, encod
 // RecallStats is what a review reads to judge a shadow record and what an
 // owner reads to see how often experiences interrupt.
 type RecallStats struct {
-	Scope          string `json:"scope"`
-	Pending        int    `json:"pending"`
-	Shadow         int    `json:"shadow"`
-	Admitted       int    `json:"admitted"`
+	Scope    string `json:"scope"`
+	Pending  int    `json:"pending"`
+	Shadow   int    `json:"shadow"`
+	Admitted int    `json:"admitted"`
 	// Reminded counts fresh admissions: they match and remind once per
 	// association without ever interrupting.
-	Reminded       int    `json:"reminded"`
-	Silent         int    `json:"silent"`
-	LegacyWithHits int    `json:"legacy_with_hits"`
+	Reminded       int `json:"reminded"`
+	Silent         int `json:"silent"`
+	LegacyWithHits int `json:"legacy_with_hits"`
 	// Inactive counts records a cleanup archived or superseded that carry a
 	// recall state or hits. Nobody reviews them and they are in none of the
 	// other counts.

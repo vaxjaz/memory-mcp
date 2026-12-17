@@ -561,10 +561,15 @@ def review(report, rig):
                  ok and items[0].get("sessions") == ["review-worker-2"] and items[0].get("changes") == answer["changes"]
                  and items[0].get("hits_without_detail") == 0, items)
     ok, out = submit(second, [cue])
-    report.check("a second recall verdict admits the record",
-                 ok and out.get("review", {}).get("outcomes", [{}])[0].get("recall_status") == "approved", out)
+    report.check("a second recall verdict admits the record as remind-only, not as an interrupting approval",
+                 ok and out.get("review", {}).get("outcomes", [{}])[0].get("recall_status") == "reminded", out)
     code, out, _ = rig.hook("PreToolUse", "review-worker-3", rig.a, tool_name="Read", tool_input={"file_path": "entReview.txt"}, tool_use_id="rv-3")
-    report.check("an admitted record interrupts", out.get("decision") == "block", out)
+    context = (out.get("hookSpecificOutput") or {}).get("additionalContext", "") or ""
+    report.check("the promoted shadow only reminds; it never blocks the call",
+                 code == 0 and not out.get("decision") and bool(context), out)
+    code, out, _ = rig.hook("PreToolUse", "review-worker-3", rig.a, tool_name="Read", tool_input={"file_path": "entReview.txt"}, tool_use_id="rv-3b")
+    report.check("the promoted shadow stays quiet after its one reminder",
+                 code == 0 and out == {}, out)
 
     rig.call("memory_cleanup", {"action": "review_release", "scope": SCOPE_A, "review_code": second})
     # A review can also be asked for without a code, and can keep a record quiet.
@@ -605,10 +610,24 @@ def review(report, rig):
     rig.call("memory_cleanup", {"action": "review_release", "scope": SCOPE_A, "review_code": remind_code})
     ok, out = rig.call("memory_cleanup", {"action": "review_claim", "scope": SCOPE_A})
     report.check("with nothing waiting no review is started", not ok and "nothing is waiting" in out, out)
+    # A retried tool call keeps its tool-use ID: the record it matched is
+    # counted once, so the review queue does not grow on retries. A fresh
+    # session sees the record once more; the retry of that call does not add.
+    code, out, _ = rig.hook("PreToolUse", "remind-worker-2", rig.a, tool_name="Read", tool_input={"file_path": "entRemind.txt"}, tool_use_id="rm-retry")
+    code, out, _ = rig.hook("PreToolUse", "remind-worker-2", rig.a, tool_name="Read", tool_input={"file_path": "entRemind.txt"}, tool_use_id="rm-retry")
+    report.check("a retried call stays quiet and does not double-count",
+                 code == 0 and out == {}, out)
+    with closing(sqlite3.connect(rig.library / "memory.db", timeout=30)) as db:
+        before_hits = db.execute("SELECT recall_hits FROM entries WHERE id=?", (fresh["id"],)).fetchone()[0]
+    code, out, _ = rig.hook("PreToolUse", "remind-worker-2", rig.a, tool_name="Read", tool_input={"file_path": "entRemind.txt"}, tool_use_id="rm-retry-2")
+    code, out, _ = rig.hook("PreToolUse", "remind-worker-2", rig.a, tool_name="Read", tool_input={"file_path": "entRemind.txt"}, tool_use_id="rm-retry-2")
+    with closing(sqlite3.connect(rig.library / "memory.db", timeout=30)) as db:
+        after_hits = db.execute("SELECT recall_hits FROM entries WHERE id=?", (fresh["id"],)).fetchone()[0]
+    report.check("the retried call left one hit, not two", after_hits == before_hits + 1, (before_hits, after_hits))
     ok, stats = rig.call("memory_cleanup", {"action": "review_stats", "scope": SCOPE_A})
     report.check("review_stats sums up the project",
                  ok and stats["recall_stats"]["pending"] == 0 and stats["recall_stats"]["shadow"] == 0 and stats["recall_stats"]["silent"] == 1
-                 and stats["recall_stats"]["reminded"] == 1
+                 and stats["recall_stats"]["reminded"] == 2
                  and stats["recall_stats"]["admitted"] >= 1 and not stats["recall_stats"].get("active_claim"), stats.get("recall_stats"))
 
     # A record a cleanup archived never interrupts, so there is nothing to review.

@@ -473,8 +473,12 @@ func (s *Store) Put(ctx context.Context, d Draft, previousID string) (Entry, err
 				// Keep the original evidence while refreshing entry selectors.
 				if d.experienceValidated {
 					// The match rules are what a recall review verified. An alias
-					// update that changes them leaves an admitted record unverified.
-					if (old.RecallState == RecallApproved || old.RecallState == RecallShadow) && cueRulesKey(old.Profile.Experience.Cues) != cueRulesKey(d.Profile.Experience.Cues) {
+					// update that changes them leaves a reviewed record — admitted,
+					// shadow, or remind-only — unverified: a remind-only record whose
+					// entrances were just widened is not what the review admitted.
+					// An update that adds only evidence leaves the rules, and the
+					// state with them, untouched.
+					if old.RecallState != RecallPending && cueRulesKey(old.Profile.Experience.Cues) != cueRulesKey(d.Profile.Experience.Cues) {
 						demoted = true
 					}
 					old.Profile.Experience = recognitionUpdate(old.Profile.Experience, d.Profile.Experience)

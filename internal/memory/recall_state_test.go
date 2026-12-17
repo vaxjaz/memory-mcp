@@ -218,3 +218,54 @@ func TestAliasUpdateKeepsStateOnlyForUnchangedRules(t *testing.T) {
 		t.Fatal("new entrances were not stored", len(stored.Entry.Profile.Experience.Cues[0].Matches))
 	}
 }
+
+// An alias update that changes the match rules withdraws a remind-only
+// admission too: the widened entrances were never what the review admitted.
+// An update that adds only evidence keeps the reminded state.
+func TestAliasUpdateWithdrawsRemindOnlyWhenRulesChange(t *testing.T) {
+	s, _, in := experienceFixture(t)
+	first := recordAdmitted(t, s, in)
+	if err := s.ForceRecallState(ctx, first.ID, RecallReminded); err != nil {
+		t.Fatal(err)
+	}
+	// Alias update with a changed rule: reminded withdrawn, pending again.
+	// The draft reuses the stored body word for word, so nothing but the cue
+	// rules differ and the write lands through the recognition-update path.
+	changed := in
+	changed.RequestID = "alias-rules"
+	changed.Experience.Cues = append([]ExperienceCue(nil), in.Experience.Cues...)
+	changed.Experience.Cues[0].Matches = append(append([]CueMatch(nil), in.Experience.Cues[0].Matches...), CueMatch{Rule: matching.Rule{Op: "token"}, Entrances: []string{"another.admission.gate"}})
+	if cueRulesKey(changed.Experience.Cues) == cueRulesKey(in.Experience.Cues) {
+		t.Fatal("the alias variant did not change any cue rule")
+	}
+	widened, err := s.RecordExperience(ctx, changed)
+	if err != nil || !widened.Reused || widened.ID != first.ID {
+		t.Fatal("the rule-changing alias did not reuse the version", widened, err)
+	}
+	stored, _ := s.Read(ctx, first.ID)
+	if stored.Entry.RecallState != RecallPending {
+		t.Fatal("a rule-changing alias kept the reminded state", stored.Entry.RecallState)
+	}
+	// An update that adds only evidence keeps the rules, and the state with
+	// them: the admission of the widened version goes back to reminded first,
+	// then a supplement of only new evidence keeps that state.
+	after, _ := s.Read(ctx, stored.Entry.ID)
+	afterState := after.Entry.RecallState
+	corroborate := in
+	corroborate.RequestID = "alias-evidence"
+	corroborate.PreviousID = stored.Entry.ID
+	corroborate.Experience.Evidence = append([]ExperienceEvidence(nil), after.Entry.Profile.Experience.Evidence...)
+	corroborate.Experience.Evidence = append(corroborate.Experience.Evidence, ExperienceEvidence{Kind: "business", Reference: "fixture:corroborate", Observation: "独立台账。"})
+	corroborate.Experience.Cues = append([]ExperienceCue(nil), after.Entry.Profile.Experience.Cues...)
+	if cueRulesKey(corroborate.Experience.Cues) != cueRulesKey(after.Entry.Profile.Experience.Cues) {
+		t.Fatal("the supplement variant changed the cue rules")
+	}
+	supplemented, err := s.RecordExperience(ctx, corroborate)
+	if err != nil || supplemented.Action != "revise" {
+		t.Fatal("the evidence-only revision did not land", supplemented, err)
+	}
+	final, _ := s.Read(ctx, supplemented.ID)
+	if final.Entry.RecallState != afterState {
+		t.Fatal("an evidence-only revision reset the reviewed state", final.Entry.RecallState, afterState)
+	}
+}

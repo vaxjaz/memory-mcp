@@ -382,13 +382,26 @@ func TestSubmitReviewGatesRecallOnSamples(t *testing.T) {
 		t.Fatal("deferral changed the shadow record", result, err)
 	}
 	s.ReleaseReviewClaim(ctx, "project:demo", shadow.Code)
-	final, _, _ := s.IssueReviewClaim(ctx, "zcode", "project:demo")
-	// A shadow record is admitted by a plain recall; the shadow flag is not needed again.
-	if result, err = s.SubmitReview(ctx, "project:demo", final.Code, []ReviewDecision{recall}); err != nil || result.Outcomes[0].RecallState != RecallApproved {
-		t.Fatal("second recall did not admit the record", result, err)
+	// A deferral judged the hit it saw: without a new one the shadow is not
+	// re-offered, so the queue is empty for this claim.
+	if again, waiting, _ := s.IssueReviewClaim(ctx, "zcode", "project:demo"); again.Code != "" || waiting != 0 {
+		t.Fatal("a deferred shadow without a new hit was re-offered", waiting)
 	}
-	if hits, _ := s.MatchExperiences(ctx, "project:demo", "settlementCode"); len(hits) != 1 || hits[0].RecallState() != RecallApproved {
-		t.Fatal("admitted record does not wake", hits)
+	if err = s.RecordRecallHits(ctx, []ExperienceMatch{{ID: first.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	final, _, _ := s.IssueReviewClaim(ctx, "zcode", "project:demo")
+	if final.Code == "" {
+		t.Fatal("no claim for the shadow after its new hit", final)
+	}
+	// A shadow record is admitted by a plain recall; the shadow flag is not
+	// needed again, and even this second admission never starts interruptions:
+	// the record becomes remind-only, not approved.
+	if result, err = s.SubmitReview(ctx, "project:demo", final.Code, []ReviewDecision{recall}); err != nil || result.Outcomes[0].RecallState != RecallReminded {
+		t.Fatal("second recall did not admit the record as remind-only", result, err)
+	}
+	if hits, _ := s.MatchExperiences(ctx, "project:demo", "settlementCode"); len(hits) != 1 || hits[0].RecallState() != RecallReminded {
+		t.Fatal("admitted record does not match as reminded", hits)
 	}
 	if _, waiting, _ = s.IssueReviewClaim(ctx, "zcode", "project:demo"); waiting != 0 {
 		t.Fatal("admitted and silent records are still queued", waiting)
@@ -1239,5 +1252,54 @@ func TestReviewItemNamesHitSessionsAndTheJudgment(t *testing.T) {
 	}
 	if batch, err = s.ClaimReviewBatch(ctx, in.Scope, claim.Code); err != nil || batch.Items[0].HitsWithoutDetail != 0 {
 		t.Fatal("more logged calls than counted hits must not give a negative count", batch.Items, err)
+	}
+}
+
+// A retried tool call keeps its tool-use ID: its matches are counted once, and
+// a record that first matched on the retry still gets its one hit. A call the
+// host could not identify is counted as it happens, the way it always was.
+func TestRecallHitsAreCountedOncePerCall(t *testing.T) {
+	s, project, in := experienceFixture(t)
+	record := pendingForReview(t, s, project, "0", reviewFacts[0])
+	matches := []ExperienceMatch{{ID: record.ID}}
+	if err := s.RecordRecallHitsForCall(ctx, "call-1", matches); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordRecallHitsForCall(ctx, "call-1", matches); err != nil {
+		t.Fatal(err)
+	}
+	// A retry can also broaden what the call matched.
+	if err := s.RecordRecallHitsForCall(ctx, "call-1", matches); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := s.Read(ctx, record.ID)
+	if err != nil || stored.Entry.RecallHits != 1 {
+		t.Fatal("a retried call was counted more than once", stored.Entry.RecallHits, err)
+	}
+	// Another call is another observation.
+	if err := s.RecordRecallHitsForCall(ctx, "call-2", matches); err != nil {
+		t.Fatal(err)
+	}
+	stored, err = s.Read(ctx, record.ID)
+	if err != nil || stored.Entry.RecallHits != 2 {
+		t.Fatal("a second call was not counted", stored.Entry.RecallHits, err)
+	}
+	// The unshadowed record still counts on every call.
+	other := in
+	other.RequestID = "counting-plain"
+	plain := seedExperience(t, s, other)
+	if err := s.RecordRecallHits(ctx, []ExperienceMatch{{ID: plain.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordRecallHits(ctx, []ExperienceMatch{{ID: plain.ID}}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err = s.Read(ctx, plain.ID)
+	if err != nil || stored.Entry.RecallHits != 2 {
+		t.Fatal("the unnamed path changed", stored.Entry.RecallHits, err)
+	}
+	// An over-long call ID falls back to the unnamed path instead of failing.
+	if err := s.RecordRecallHitsForCall(ctx, strings.Repeat("x", 513), matches); err != nil {
+		t.Fatal(err)
 	}
 }

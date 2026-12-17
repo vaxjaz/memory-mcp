@@ -198,7 +198,9 @@ func (r Runtime) experience(ctx context.Context, e Event, scope string) (map[str
 		}
 		hits, cancelHits := context.WithTimeout(ctx, 300*time.Millisecond)
 		// Counting is best effort: a lost count changes an order, never a delivery.
-		_ = r.Store.RecordRecallHits(hits, matches)
+		// The call is named so a retry under the same tool-use ID is not counted
+		// twice; the identity row stores only the call ID and the matched record.
+		_ = r.Store.RecordRecallHitsForCall(hits, e.ToolUseID, matches)
 		cancelHits()
 		if len(shadow) > 0 {
 			// A shadow hit has a row of its own, also when an admitted record
@@ -254,13 +256,22 @@ func (r Runtime) experience(ctx context.Context, e Event, scope string) (map[str
 			if err != nil || !enabled {
 				return empty, err
 			}
+			// A failed business probe keeps one row of its own: tool and
+			// session, never the command or the error body. It does not depend
+			// on the project's Observe configuration, so the failure is
+			// observable before anything is configured to watch. A retry of
+			// the same call adds no second row.
+			_ = r.Store.HookLogOnce(ctx, e.Name, scope, e.Session, "probe_failed_native", e.Tool, e.ToolUseID)
 			rule, ok := r.effectiveResultRule(ctx, e, scope)
 			if !ok {
 				return empty, nil
 			}
 			return empty, r.finishProbeFacts(ctx, e, scope, rule.Observe)
 		}
-		_ = r.Store.HookLog(ctx, e.Name, scope, e.Session, "lookup_failed_native", e.Tool)
+		// A failed lookup is one deduplicated row plus the release of the
+		// challenge bound to that call. Neither stores the command, the error
+		// body or anything of the conversation.
+		_ = r.Store.HookLogOnce(ctx, e.Name, scope, e.Session, "lookup_failed_native", e.Tool, e.ToolUseID)
 		return empty, r.Store.FailExperienceLookup(ctx, r.host(), scope, e.Session, e.ToolUseID)
 	case "PostToolUse":
 		if review, er := r.reviewWindow(ctx, e, scope); er != nil || review {

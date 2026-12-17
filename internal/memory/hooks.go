@@ -51,7 +51,7 @@ func (s *Store) InitHooks(ctx context.Context) error {
  recall TEXT NOT NULL DEFAULT '',note TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS hook_turn_session ON hook_turns(scope,session,created_at DESC);
  CREATE TABLE IF NOT EXISTS hook_runs(id INTEGER PRIMARY KEY AUTOINCREMENT,event TEXT NOT NULL,scope TEXT NOT NULL,
- session TEXT NOT NULL,result TEXT NOT NULL,detail TEXT NOT NULL,created_at TEXT NOT NULL);`)
+ session TEXT NOT NULL,result TEXT NOT NULL,detail TEXT NOT NULL,tool_call_id TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL);`)
 	return err
 }
 
@@ -406,6 +406,41 @@ func (s *Store) HookReviewDone(ctx context.Context, in ReviewInput) (HookTurn, e
 // reads the twenty latest of a session and nothing else needs the history.
 const hookLogLimit = 20000
 
+// HookLogOnce writes a bounded event row only when this call, named by its
+// tool-use ID, has not left one of the same result already. The row carries
+// the event, scope, session, result and detail only — never a command, an
+// error body or anything of the conversation. An unidentified call logs every
+// time, the way HookLog does.
+func (s *Store) HookLogOnce(ctx context.Context, event, scope, session, result, detail, callID string) error {
+	if callID == "" || len(callID) > 512 {
+		return s.HookLog(ctx, event, scope, session, result, detail)
+	}
+	if err := s.ensureHookCallColumn(); err != nil {
+		return err
+	}
+	var seen int
+	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM hook_runs WHERE session=? AND result=? AND tool_call_id=?", session, result, callID).Scan(&seen); err != nil || seen > 0 {
+		return err
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO hook_runs(event,scope,session,result,detail,tool_call_id,created_at)VALUES(?,?,?,?,?,?,?)`,
+		event, scope, session, result, detail, callID, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+// ensureHookCallColumn adds hook_runs.tool_call_id to a library opened by an
+// older program. The PRAGMA probe keeps it idempotent on every later open.
+func (s *Store) ensureHookCallColumn() error {
+	if _, err := s.db.Exec(`ALTER TABLE hook_runs ADD COLUMN tool_call_id TEXT NOT NULL DEFAULT ''`); err == nil {
+		return nil
+	} else {
+		var present bool
+		if err := s.db.QueryRow("SELECT count(*)>0 FROM pragma_table_info('hook_runs') WHERE name='tool_call_id'").Scan(&present); err != nil || !present {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) HookLog(ctx context.Context, event, scope, session, result, detail string) error {
 	if err := s.InitHooks(ctx); err != nil {
 		return err
@@ -450,4 +485,11 @@ func (s *Store) HookDiagnostics(ctx context.Context, session string) (map[string
 		runs = append(runs, map[string]string{"event": ev, "scope": sc, "session": se, "result": re, "detail": de, "created_at": at})
 	}
 	return map[string]any{"pending_reviews": pending, "recent_events": runs, "model_used_material": "unknown unless verified in the host"}, rows.Err()
+}
+
+// QueryTestLog counts the rows of one result in the bounded event log for one
+// session, for tests that check what a hook left behind without reading the
+// table directly.
+func (s *Store) QueryTestLog(ctx context.Context, session, result string, out *int) error {
+	return s.db.QueryRowContext(ctx, "SELECT count(*) FROM hook_runs WHERE session=? AND result=?", session, result).Scan(out)
 }

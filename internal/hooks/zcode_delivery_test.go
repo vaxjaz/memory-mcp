@@ -105,3 +105,29 @@ func TestZCodeNativeFailureDoesNotCountAsDelivered(t *testing.T) {
 		t.Fatal(string(data))
 	}
 }
+
+// A failed business probe leaves one deduplicated row of its own — tool and
+// session, never the command or the error body — without any Observe
+// configuration: the failure is observable before anything is set up to
+// watch. A retry under the same call ID adds no second row.
+func TestFailedBusinessProbeLogsItsOwnRowWithoutObserve(t *testing.T) {
+	store, runtime, project := trialFixture(t)
+	runtime.Host = "zcode"
+	failing := event("PreToolUse", project, "probe-fail", "")
+	failing.Tool, failing.Input = "Grep", map[string]any{"pattern": "LYN 创建准入"}
+	if out := handle(t, runtime, failing); out["decision"] != "block" {
+		t.Fatal("the probe did not run", out)
+	}
+	failure := event("PostToolUseFailure", project, "probe-fail", "")
+	failure.Tool, failure.ToolUseID = "Grep", "grep-fail"
+	failure.Input = map[string]any{"pattern": "LYN 创建准入"}
+	handle(t, runtime, failure)
+	handle(t, runtime, failure)
+	var rows int
+	if err := store.QueryTestLog(testCtx, "probe-fail", "probe_failed_native", &rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 1 {
+		t.Fatal("the failed probe did not leave exactly one row", rows)
+	}
+}
